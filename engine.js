@@ -1,0 +1,369 @@
+// Amatu Browser · page engine: loads a page through the relay, strips ads and scripts, and returns a locked document.
+//
+// How a page travels:  this device → r.jina.ai (opens the page in its own Chrome) → cleaned here → <iframe srcdoc>
+//                      pictures → images.weserv.nl (shrinks them to WebP)
+// The site only ever sees the relay. The document carries a CSP that allows no other address at all, so a picture,
+// font or style that was missed below cannot reach the site on its own: it stays empty.
+(() => {
+  'use strict';
+  const RELAY = 'https://r.jina.ai/', PIC = 'https://images.weserv.nl/';
+  const PER_MIN = 20;                      // the relay's limit per IP without a key
+  const UA = {
+    desktop: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
+    mobile: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36',
+  };
+  // WebKit delivers no events from a frame whose sandbox forbids scripts, so there the CSP alone (script-src 'none') forbids them.
+  const WEBKIT = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Android/.test(navigator.userAgent);
+  const SANDBOX = 'allow-same-origin allow-modals' + (WEBKIT ? ' allow-scripts' : '');
+  const CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src https://images.weserv.nl https://wsrv.nl data: blob:; media-src data: blob:; font-src data:; form-action 'none'; base-uri 'none'";
+
+  class LoadError extends Error { constructor(code, msg, wait) { super(msg || code); this.code = code; this.wait = wait || 0; } }
+
+  // ---------- relay ----------
+  const calls = [];
+  const spent = () => { const t = Date.now() - 60e3; while (calls.length && calls[0] < t) calls.shift(); return calls.length; };
+  const left = () => (E.key ? 400 : PER_MIN) - spent();
+  const waitMs = () => calls.length ? Math.max(1000, calls[0] + 60500 - Date.now()) : 1000;
+
+  async function relay(url, { fmt = 'html', fresh = false, mobile = false, signal, ms = 45e3 } = {}) {
+    if (left() <= 0) throw new LoadError('penuh', '', waitMs());
+    calls.push(Date.now());
+    const h = { 'X-Return-Format': fmt, 'X-User-Agent': mobile ? UA.mobile : UA.desktop };      // no X-Locale: it makes many sites answer with their robot wall
+    if (fresh) h['X-No-Cache'] = 'true';
+    if (E.key) h.Authorization = 'Bearer ' + E.key;
+    const tm = new AbortController(), t = setTimeout(() => tm.abort(), ms);
+    const stop = () => tm.abort();
+    if (signal) { if (signal.aborted) tm.abort(); else signal.addEventListener('abort', stop, { once: true }); }
+    let r, s;
+    try {
+      r = await fetch(RELAY + url.replace(/#.*$/, ''), { headers: h, signal: tm.signal, credentials: 'omit', referrerPolicy: 'no-referrer' });
+      s = await r.text();
+    } catch {
+      if (signal && signal.aborted) throw new LoadError('batal');
+      throw new LoadError(tm.signal.aborted ? 'lambat' : navigator.onLine === false ? 'offline' : 'jaringan');
+    } finally { clearTimeout(t); if (signal) signal.removeEventListener('abort', stop); }
+    if (r.status === 429) { while (calls.length < PER_MIN) calls.push(Date.now()); throw new LoadError('penuh', '', (+r.headers.get('retry-after') || 30) * 1000); }
+    if (!r.ok || /^\{"data":null,"code":\d+/.test(s)) {
+      let m = ''; try { const j = JSON.parse(s); m = j.readableMessage || j.message || ''; } catch { }
+      if (r.status === 401 || r.status === 402) throw new LoadError('kunci', m);
+      throw new LoadError(/Anonymous access|abuse/i.test(m) ? 'tolak' : /resolve|ENOTFOUND|DNS/i.test(m) ? 'alamat' : 'situs', m.slice(0, 200));
+    }
+    return s;
+  }
+
+  // ---------- addresses ----------
+  const abs = (u, base) => { try { const x = new URL(String(u).trim(), base || undefined); return /^https?:$/.test(x.protocol) ? x.href : ''; } catch { return ''; } };
+  const isPrivate = h => /^(localhost|.*\.(local|lan|home|internal|localhost|test)|\[.*\]|0\.|10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(h) || !h.includes('.');
+
+  // What was typed: an address or words to look up
+  function parse(text) {
+    const s = String(text || '').trim();
+    if (!s) return '';
+    if (/^https?:\/\//i.test(s)) return abs(s);
+    if (!/\s/.test(s) && /^[\p{L}\p{N}-]+(\.[\p{L}\p{N}-]+)*\.(\p{L}{2,}|xn--[a-z0-9]+)(:\d+)?([/?#].*)?$/u.test(s)) return abs('https://' + s);
+    if (!/\s/.test(s) && /^\d{1,3}(\.\d{1,3}){3}(:\d+)?([/?#].*)?$/.test(s)) return abs('http://' + s);
+    return search(s);
+  }
+  const ENGINES = {
+    yahoo: { n: 'Yahoo Indonesia', u: 'https://id.search.yahoo.com/search?p=' },
+    searx: { n: 'SearXNG', u: 'https://searx.ro/search?q=' },
+    bing: { n: 'Bing', u: 'https://www.bing.com/search?setlang=id&q=' },
+    wiki: { n: 'Wikipedia', u: 'https://id.wikipedia.org/w/index.php?fulltext=1&search=' },
+  };
+  const search = q => (ENGINES[E.engine] || ENGINES.yahoo).u + encodeURIComponent(q);
+  const queryOf = u => { try { const x = new URL(u); return /(^|\.)(searx|bing|google|duckduckgo|search\.yahoo)\./.test(x.hostname) && /^\/(search|html)?\/?$/.test(x.pathname) ? x.searchParams.get('q') || x.searchParams.get('p') || '' : ''; } catch { return ''; } };
+
+  // Links that only pass through a counter: go straight to the page they point at
+  function unwrap(u) {
+    for (let i = 0; i < 3; i++) {
+      let x; try { x = new URL(u); } catch { return u; }
+      const h = x.hostname.replace(/^www\./, ''), q = k => x.searchParams.get(k) || '';
+      let to = '';
+      if (h === 'bing.com' && x.pathname === '/ck/a') {
+        const m = /^a1(.+)$/.exec(q('u'));
+        if (m) try { to = new TextDecoder().decode(Uint8Array.from(atob(m[1].replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0))); } catch { }
+        if (to.startsWith('/')) to = 'https://www.bing.com' + to;
+      } else if (/^google\.[a-z.]+$/.test(h) && x.pathname === '/url') to = q('q') || q('url');
+      else if (h === 'duckduckgo.com' && x.pathname.startsWith('/l/')) to = q('uddg');
+      else if (/^(l|lm)\.(facebook|instagram|threads)\.com$/.test(h)) to = q('u');
+      else if (h === 'youtube.com' && x.pathname === '/redirect') to = q('q');
+      else if (/(^|\.)search\.yahoo\.com$/.test(h) && /\/RU=/.test(x.pathname)) { try { to = decodeURIComponent(/\/RU=([^/]+)/.exec(x.pathname)[1]); } catch { } }
+      else if (h === 'out.reddit.com') to = q('url');
+      to = abs(to); if (!to || to === u) break; u = to;
+    }
+    try {                                  // tracking tags in the address itself
+      const x = new URL(u); let cut = false;
+      for (const k of [...x.searchParams.keys()]) if (/^(utm_|fbclid$|gclid$|dclid$|msclkid$|yclid$|igshid$|mc_eid$|_hsenc$|_hsmi$)/i.test(k)) { x.searchParams.delete(k); cut = true; }
+      return cut ? x.href : u;
+    } catch { return u; }
+  }
+
+  // ---------- pictures ----------
+  const QUALITY = { hemat: [720, 55], normal: [1280, 74], tajam: [2200, 86] };
+  function pic(u, base, max) {
+    u = String(u || '').trim();
+    if (/^data:image\//i.test(u)) return u;
+    u = abs(u, base); if (!u) return '';
+    if (u.startsWith(PIC)) return u;
+    const [w, q] = QUALITY[E.quality] || QUALITY.normal, p = new URLSearchParams({ url: u, w: String(Math.min(max || w, w)), output: 'webp', q: String(q) });
+    if (/\.gif(\?|$)/i.test(u)) p.set('n', '-1');
+    return PIC + '?' + p + '&we';
+  }
+  const original = u => PIC + '?' + new URLSearchParams({ url: u });
+  const icon = host => PIC + '?' + new URLSearchParams({ url: 'https://www.google.com/s2/favicons?sz=64&domain=' + host, w: '64', output: 'png' });
+  function fromSet(v) {                    // best candidate of a srcset: the smallest one that is still sharp
+    const list = [...String(v || '').matchAll(/\s*(\S*[^\s,])(?:\s+([\d.]+)([wx]))?\s*(?:,|$)/g)].map(m => ({ u: m[1], n: m[3] === 'w' ? +m[2] : (+m[2] || 1) * 800 }));
+    if (!list.length) return '';
+    list.sort((a, b) => a.n - b.n);
+    return (list.find(c => c.n >= 1000) || list[list.length - 1]).u;
+  }
+
+  // ---------- ads ----------
+  let hosts = null;
+  const loadHosts = () => hosts ? Promise.resolve(hosts) : fetch('data/ads.txt?v=1').then(r => r.ok ? r.text() : '').then(t => (hosts = new Set(t.split('\n').filter(Boolean)))).catch(() => new Set());
+  function isAd(u) {
+    if (!hosts || !u) return false;
+    let h; try { h = new URL(u).hostname; } catch { return false; }
+    for (const p = h.split('.'); p.length > 1; p.shift()) if (hosts.has(p.join('.'))) return true;
+    return false;
+  }
+  const AD_SEL = 'ins.adsbygoogle,amp-ad,amp-embed,[id^="google_ads"],[id^="div-gpt-ad"],[data-ad-slot],[data-ad-client],[data-google-query-id],[id^="taboola-"],.OUTBRAIN,[id^="mgid"],[data-type="_mgwidget"],' +
+    '.b_ad,#b_pole .b_adSlug,.result--ad,shreddit-ad-post,[data-testid="ad"],[aria-label="Advertisement" i],[aria-label="Iklan" i]';
+  const AD_WORD = /^(?:ads?|adv|advert|adverts|advertisement|advertising|adsense|adslot|adunit|adbox|adbanner|adcontainer|adwrapper|iklan|bannerads?|sponsored|sponsor|promoted)(?:[-_]|$)|[-_](?:ads?|iklan|advert|advertisement|adslot|sponsored)(?:[-_]?\d*)$/i;
+  const AD_TEXT = /^(advertisements?|advertising|iklan|close ads?|tutup iklan|ads by .{2,20}|scroll to continue with content|lanjutkan dengan konten|bebas iklan, penuh insight.*)$/i;
+  const AD_ALL = /advertisements?|advertising|iklan|close ads?|tutup|bebas|penuh insight|gabung|kompas\.com\+|scroll to continue with content|[,+×x]/gi;
+  const NAG_SEL = '#onetrust-consent-sdk,#onetrust-banner-sdk,#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,.fc-consent-root,#didomi-host,.qc-cmp2-container,#usercentrics-root,#cookie-law-info-bar,.cookie-banner,.cookie-notice,' +
+    '#cookie-notice,[id*="cookie-consent" i],[class*="cookie-consent" i],[id*="cookie-banner" i],[class*="cookie-banner" i],[id^="sp_message_container"],.truste_overlay,.truste_box_overlay,#bnp_container,[role="dialog"][aria-label*="cookie" i]';
+  const adName = el => {
+    const c = (el.getAttribute('class') || '') + ' ' + (el.id || '');
+    return c.length > 1 && c.length < 600 && c.split(/\s+/).some(w => AD_WORD.test(w));
+  };
+  const keep = el => /^(HTML|BODY|HEAD|MAIN|ARTICLE|FORM|INPUT|TABLE|TBODY)$/.test(el.tagName) || el.textContent.length > 700 || !!el.querySelector('main,article,h1');
+
+  function dropAds(doc) {
+    let n = 0;
+    const kill = el => {
+      if (!el.isConnected) return;
+      let p = el.parentElement; el.remove(); n++;
+      while (p && /^(DIV|ASIDE|SECTION|INS|SPAN|CENTER)$/.test(p.tagName) && !p.childElementCount && !p.textContent.trim()) { const q = p.parentElement; p.remove(); p = q; }
+    };
+    doc.querySelectorAll('script[src],iframe[src],link[href],img[src]').forEach(el => { if (isAd(abs(el.getAttribute('src') || el.getAttribute('href'), doc._url))) kill(el); });
+    doc.querySelectorAll(AD_SEL).forEach(el => { if (!keep(el)) kill(el); });
+    doc.querySelectorAll('div[class],div[id],section[class],aside[class],aside[id],span[class],li[class],a[class],ins,figure[class]').forEach(el => { if (el.isConnected && adName(el) && !keep(el)) kill(el); });
+    doc.querySelectorAll('a[href]').forEach(a => { if (isAd(abs(a.getAttribute('href'), doc._url))) kill(a); });
+    // a box that holds nothing but the word "Advertisement", and the empty frame around it
+    const w = doc.createTreeWalker(doc.body, 4), boxes = [];
+    while (w.nextNode()) if (w.currentNode.data.length < 60 && AD_TEXT.test(w.currentNode.data.trim())) boxes.push(w.currentNode.parentElement);
+    for (let b of boxes) {
+      if (!b.isConnected || /^(LI|H[1-6]|BODY|STYLE|SCRIPT|OPTION)$/.test(b.tagName) || b.tagName === 'A' && !/close|tutup/i.test(b.textContent)) continue;
+      const empty = x => !x.querySelector('img,video,iframe,form,h1,h2,h3') && !x.textContent.replace(/\s+/g, ' ').replace(AD_ALL, '').trim();
+      while (b.parentElement && b.parentElement !== doc.body && empty(b.parentElement)) b = b.parentElement;
+      if (empty(b)) kill(b);
+    }
+    doc.querySelectorAll(NAG_SEL).forEach(el => { if (!keep(el) || /cookie|consent/i.test(el.id + el.className)) el.remove(); });
+    return n;
+  }
+
+  // ---------- styles ----------
+  const cssUrls = (css, base) => css.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"']*))\s*\)/gi, (all, a, b, c) => {
+    const u = (a ?? b ?? c ?? '').trim();
+    if (!u || u[0] === '#' || /^data:/i.test(u)) return all;
+    const p = pic(u, base); return p ? `url("${p.replace(/"/g, '%22')}")` : 'none';
+  });
+  const tidyCss = (css, base) => cssUrls(css.replace(/\/\*[\s\S]*?\*\//g, '').replace(/@charset[^;]*;/gi, '').replace(/@import\s*(?:url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)|"[^"]*"|'[^']*')[^;]*;/gi, '').replace(/@font-face\s*\{[^}]*\}/gi, ''), base).replace(/<\/style/gi, '<\\/style');
+
+  const CSS_CACHE = 'amatu-browser-css';
+  const box = () => 'caches' in window ? caches.open(CSS_CACHE).catch(() => null) : Promise.resolve(null);
+  async function sheet(url, opt) {         // one style sheet, kept for a week so the next page of the site is quick
+    const c = await box(), k = 'https://css.amatu.invalid/?u=' + encodeURIComponent(url);
+    const hit = c && await c.match(k).catch(() => null);
+    if (hit && Date.now() - (+hit.headers.get('x-at') || 0) < 7 * 864e5) return hit.text();
+    const ask = () => left() <= 4 ? Promise.reject(new LoadError('penuh', '', waitMs())) : relay(url, { ...opt, fmt: 'text', fresh: false, ms: 15e3 });   // 4 = room for pages
+    const s = await ask().catch(async x => {
+      if (x.code !== 'penuh' || opt.signal?.aborted) return '';
+      await new Promise(r => setTimeout(r, Math.min(x.wait, 45e3)));      // the page is readable already; its looks follow
+      return opt.signal?.aborted ? '' : ask().catch(() => '');
+    });
+    if (!s || /^\s*</.test(s) || !s.includes('{')) return '';
+    if (c) c.put(k, new Response(s, { headers: { 'x-at': String(Date.now()) } })).catch(() => { });
+    return s;
+  }
+  const forget = () => 'caches' in window ? caches.delete(CSS_CACHE).catch(() => { }) : Promise.resolve();
+
+  // ---------- the page ----------
+  const BASE_CSS = 'html,body{overflow:visible!important;position:static!important;height:auto!important}html{overflow-x:auto!important;-webkit-text-size-adjust:100%}body{min-height:100vh}' +
+    '[data-aos],.wow,.lazyload,.lazyloading{opacity:1!important;visibility:visible!important;transform:none!important}img{max-width:100%}a,img{-webkit-touch-callout:none}' +
+    '.amz-media{display:flex;align-items:center;justify-content:center;gap:10px;box-sizing:border-box;width:100%;max-width:100%;min-height:120px;margin:8px 0;padding:18px;border:1px solid #9aa7b4;border-radius:12px;background:#17222d center/cover no-repeat;color:#fff!important;font:600 15px/1.35 system-ui,sans-serif!important;text-decoration:none!important;cursor:pointer;text-align:center}' +
+    '.amz-media span{background:rgba(10,18,26,.82);color:#fff;padding:10px 16px;border-radius:99px}';
+  const PLAIN_CSS = 'body{max-width:780px;margin:0 auto;padding:20px 18px 60px;font:17px/1.6 system-ui,sans-serif;color:#17222d;background:#fff}img{height:auto}svg:not([width]){width:1.2em;height:1.2em}a{color:#0a5ea8}';
+
+  const ytId = u => { const m = /(?:youtube(?:-nocookie)?\.com\/(?:watch\?(?:[^#]*&)?v=|embed\/|shorts\/|live\/|v\/)|youtu\.be\/)([\w-]{11})/.exec(u || ''); return m ? m[1] : ''; };
+
+  function build(html, url) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const b = doc.querySelector('base[href]'); doc._url = (b && abs(b.getAttribute('href'), url)) || url;
+    const base = doc._url;
+    let blocked = E.adblock ? dropAds(doc) : 0;
+    const title = (doc.querySelector('title')?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+
+    const sheets = [...doc.querySelectorAll('link[rel~="stylesheet" i][href]')].filter(l => !/\bprint\b/i.test(l.media || '') && !/alternate/i.test(l.rel))
+      .map(l => ({ u: abs(l.getAttribute('href'), base), m: l.media && l.media !== 'all' ? l.media : '' })).filter(s => s.u && !/fonts\.googleapis|font-?awesome|use\.typekit/i.test(s.u));
+
+    // embedded players and media become a card; the app plays them when asked
+    const card = (el, to, kind, label, poster) => {
+      const a = doc.createElement('a'); a.className = 'amz-media'; a.setAttribute('href', to); a.setAttribute('data-amz', kind);
+      const s = doc.createElement('span'); s.textContent = label; a.append(s);
+      if (poster) a.setAttribute('style', `min-height:220px;background-image:url("${poster.replace(/"/g, '%22')}")`);
+      el.replaceWith(a);
+    };
+    doc.querySelectorAll('iframe').forEach(f => {
+      const u = abs(f.getAttribute('src') || f.getAttribute('data-src') || f.getAttribute('data-lazy-src'), base), y = ytId(u);
+      if (y) card(f, 'https://www.youtube.com/watch?v=' + y, 'yt', 'Putar video tanpa iklan', pic('https://i.ytimg.com/vi/' + y + '/hqdefault.jpg', base));
+      else if (/player\.vimeo|dailymotion|google\.[^/]+\/maps|openstreetmap|spotify|soundcloud/.test(u)) card(f, u, 'frame', 'Buka konten dari ' + new URL(u).hostname.replace(/^www\./, ''));
+      else f.remove();
+    });
+    doc.querySelectorAll('video,audio').forEach(v => {
+      const u = abs(v.getAttribute('src') || v.querySelector('source[src]')?.getAttribute('src'), base);
+      if (u) card(v, u, 'media', v.tagName === 'AUDIO' ? 'Putar audio' : 'Putar video', v.getAttribute('poster') && pic(v.getAttribute('poster'), base)); else v.remove();
+    });
+
+    doc.querySelectorAll('script,noscript,template,object,embed,applet,frame,frameset,portal,base,meta[http-equiv],link,track').forEach(el => el.remove());
+
+    doc.querySelectorAll('img').forEach(im => {
+      const g = k => im.getAttribute(k) || '';
+      let u = fromSet(g('data-srcset') || g('data-lazy-srcset')) || g('data-src') || g('data-lazy-src') || g('data-original') || g('data-lazy') || fromSet(g('srcset')) || g('src');
+      if (!u) u = fromSet(im.closest('picture')?.querySelector('source')?.getAttribute('srcset') || '');
+      const raw = /^data:/i.test(u) ? '' : abs(u, base), small = +g('width') > 0 && +g('width') <= 400 ? +g('width') * 2 : 0;
+      for (const k of ['srcset', 'sizes', 'data-src', 'data-srcset', 'data-lazy-src', 'data-lazy-srcset', 'data-original', 'data-lazy', 'crossorigin']) im.removeAttribute(k);
+      const p = pic(u, base, small);
+      if (p) im.setAttribute('src', p); else im.removeAttribute('src');
+      if (raw) im.setAttribute('data-amz-src', raw);
+      im.setAttribute('loading', 'lazy'); im.setAttribute('decoding', 'async');
+    });
+    doc.querySelectorAll('picture > source').forEach(s => s.remove());
+    doc.querySelectorAll('style').forEach(s => { s.textContent = tidyCss(s.textContent, base); });
+
+    for (const el of doc.querySelectorAll('*')) {
+      for (const a of [...el.attributes]) if (/^on/i.test(a.name) || a.name === 'srcdoc' || a.name === 'ping' || a.name === 'autofocus') el.removeAttribute(a.name);
+      const st = el.getAttribute('style'); if (st && /url\(/i.test(st) && !el.classList.contains('amz-media')) el.setAttribute('style', cssUrls(st, base));
+      const bg = el.getAttribute('background'); if (bg) el.setAttribute('background', pic(bg, base));
+      const db = el.getAttribute('data-bg') || el.getAttribute('data-background-image'); if (db && !/^(#|rgb)/.test(db)) { const p = pic(db.replace(/^url\(["']?|["']?\)$/g, ''), base); if (p) el.style.backgroundImage = `url("${p}")`; }
+    }
+    doc.querySelectorAll('a[href],area[href]').forEach(a => {
+      const h = a.getAttribute('href').trim(); a.removeAttribute('target');
+      if (h[0] === '#') return;
+      const u = abs(h, base);
+      if (u) a.setAttribute('href', a.dataset.amz ? u : unwrap(u)); else a.removeAttribute('href');
+    });
+    doc.querySelectorAll('form').forEach(f => { f.setAttribute('data-amz-action', abs(f.getAttribute('action') || url, base) || url); f.setAttribute('data-amz-method', (f.getAttribute('method') || 'get').toLowerCase()); f.removeAttribute('action'); });
+    doc.querySelectorAll('use').forEach(u => { const h = u.getAttribute('href') || u.getAttribute('xlink:href') || ''; if (h && h[0] !== '#') u.remove(); });
+
+    // these three must come first in <head>: nothing may load before the lock is read
+    const head = doc.head, first = [];
+    const meta = (k, v, c) => { const m = doc.createElement('meta'); m.setAttribute(k, v); m.setAttribute('content', c); first.push(m); };
+    meta('http-equiv', 'Content-Security-Policy', CSP); meta('name', 'referrer', 'no-referrer');
+    if (!doc.querySelector('meta[name="viewport" i]')) meta('name', 'viewport', 'width=device-width, initial-scale=1');
+    head.prepend(...first);
+    const w = doc.createTreeWalker(doc.body, 4, n => n.parentNode.localName === 'style' ? 2 : 1); let text = '';
+    while (text.length < 4000 && w.nextNode()) text += w.currentNode.data.replace(/\s+/g, ' ');
+    return { doc, title, sheets, blocked, text: text.trim() };
+  }
+
+  const BOT = /blocked by network security|blocked due to a network policy|verify(ing)? (that )?you('re| are) (not a |a )?(bot|human|robot)|not a robot|are you a robot|just a moment\.\.\.|checking your browser|enable javascript and cookies to continue|attention required! \| cloudflare|access (to this page has been )?denied|request (was )?blocked|unusual traffic|complete the (captcha|security check)|pardon our interruption/i;
+
+  // Pictures a site's own script would have revealed (hidden <img> inside an empty, visible box): show them ourselves
+  function mend(d) {
+    const w = d.defaultView; if (!w) return;
+    for (const i of d.images) {
+      const p = i.parentElement; if (!p || !i.getAttribute('src') || p.childElementCount > 2 || p.textContent.trim().length > 3) continue;
+      const s = w.getComputedStyle(i); if (s.display !== 'none' && s.opacity !== '0' && s.visibility !== 'hidden') continue;
+      const ps = w.getComputedStyle(p), r = p.getBoundingClientRect(); if (ps.display === 'none' || ps.visibility === 'hidden' || r.width < 60 || r.height < 40 || ps.backgroundImage !== 'none') continue;
+      i.style.cssText += ';display:block!important;visibility:visible!important;opacity:1!important;width:100%!important;height:100%!important;object-fit:cover';
+    }
+  }
+
+  // url → {html, title, blocked, url}. `late` gets the styles that arrive after the page is shown.
+  async function load(url, { fresh, mobile, signal, step = () => { } } = {}) {
+    const host = new URL(url).hostname;
+    if (isPrivate(host)) throw new LoadError('lokal');
+    const ads = loadHosts();
+    step(.15);
+    // The relay keeps one copy per address, made for a desktop: a phone page must be asked for anew. If the site then shows
+    // its robot wall, the kept copy is still better than nothing.
+    const read = async anew => {
+      const raw = await relay(url, { fresh: anew, mobile, signal }); await ads; step(.6);
+      const b = build(raw, url), n = b.text.length;
+      b.bad = n < 20 && !b.doc.images.length ? 'kosong' : n < 1500 && BOT.test(b.title + ' ' + b.text) ? 'bot' : '';
+      return b;
+    };
+    let got = await read(fresh || mobile);
+    if (got.bad && (fresh || mobile)) got = await read(false);
+    if (got.bad) throw new LoadError(got.bad);
+    const { doc, title, sheets, blocked } = got;
+
+    const own = doc.createElement('style'); own.id = 'amz-base'; own.textContent = BASE_CSS; doc.head.append(own);
+    const slots = sheets.slice(0, 9).map(s => { const e = doc.createElement('style'); if (s.m) e.setAttribute('media', s.m); own.before(e); return { ...s, e }; });
+    let shown = false, good = doc.querySelectorAll('style').length > slots.length + 1 ? 1 : 0;
+    const late = [];
+    const jobs = slots.map((s, i) => sheet(s.u, { mobile, signal }).then(t => {
+      if (!t) return; good++;
+      const css = tidyCss(t, s.u); s.e.textContent = css; s.e.setAttribute('data-amz-css', String(i));
+      if (shown) late.forEach(f => f(i, css, s.m));
+    }));
+    slots.forEach((s, i) => s.e.setAttribute('data-amz-css', String(i)));
+    let done = 0; jobs.forEach(j => j.then(() => { done++; if (!shown) step(.6 + .35 * done / jobs.length); }));
+    await Promise.race([Promise.all(jobs), new Promise(r => setTimeout(r, 4000))]);
+    if (signal && signal.aborted) throw new LoadError('batal');
+    const plain = !good;
+    if (plain) own.textContent += PLAIN_CSS;
+    const html = () => '<!DOCTYPE html>' + doc.documentElement.outerHTML;
+    const out = { url, title: title || host.replace(/^www\./, ''), blocked, plain, html: html(), onStyle: f => late.push(f) };
+    shown = true;
+    Promise.all(jobs).then(() => { if (good && plain) own.textContent = BASE_CSS; out.html = html(); if (good && plain) late.forEach(f => f(-1, BASE_CSS)); });
+    step(1);
+    return out;
+  }
+
+  // Search results as plain data: one request, no ads, no tracking links. Some servers hand a relay made-up results, so a
+  // list only counts when it really is about the words that were asked for; otherwise the next engine is tried.
+  const fits = (list, q) => {
+    const w = [...new Set(q.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(x => x.length > 2))]; if (!w.length) return 1;
+    return list.filter(r => { const t = (r.t + ' ' + r.p + ' ' + r.u).toLowerCase(); return w.filter(x => t.includes(x)).length * 2 >= w.length; }).length / Math.max(1, list.length);
+  };
+  async function results(url, opt) {
+    const q = queryOf(url), first = Object.values(ENGINES).find(e => url.startsWith(e.u.split('?')[0])) || ENGINES.yahoo;
+    const order = [url, ...(url === first.u + encodeURIComponent(q) ? [ENGINES.yahoo, ENGINES.searx, ENGINES.bing].filter(e => e !== first).map(e => e.u + encodeURIComponent(q)) : [])];
+    let best = [], score = 0, err = null;
+    for (const u of order) {
+      let l = [];
+      try { l = await resultsOf(u, opt); } catch (x) { if (/batal|offline/.test(x.code) || (x.code === 'penuh' && !best.length)) throw x; err = x; if (x.code === 'penuh') break; }
+      const n = l.length ? fits(l, q) : 0;
+      if (n > score) { best = l; score = n; best.from = u; }
+      if (n >= .4) break;
+    }
+    if (!best.length && err) throw err;
+    best.weak = score > 0 && score < .4;
+    return best;
+  }
+  async function resultsOf(url, opt) {
+    let d; const seen = new Set(), yahoo = url.startsWith(ENGINES.yahoo.u.split('?')[0]);
+    for (const h of yahoo ? ['id.', 'sg.', 'uk.'] : ['']) {      // Yahoo has short hiccups and the relay would keep repeating that answer: always ask anew
+      d = new DOMParser().parseFromString(await relay(yahoo ? url.replace('//id.', '//' + h) : url, yahoo ? { ...opt, fresh: true } : opt), 'text/html');
+      if (!yahoo || d.querySelector('div.algo')) break;
+    }
+    const list = [...d.querySelectorAll('div.algo,li.b_algo,article.result')].map(l => {
+      const a = l.querySelector('h2 a[href],h3 a[href],.compTitle a[href]'), h = l.querySelector('h2,h3'), p = l.querySelector('.compText,p.content,.b_caption p,[class*="b_lineclamp"],.b_paractl,.b_algoSlug');
+      if (!a || !h) return null;
+      if (l.matches('.algo')) h.querySelectorAll('span.d-ib.p-abs,span.ls-n').forEach(x => x.remove());      // Yahoo puts the address inside the title
+      p?.querySelectorAll('.news_dt,.algoSlug_icon').forEach(x => x.remove());
+      return { t: h.textContent.replace(/\s+/g, ' ').trim(), u: unwrap(abs(a.getAttribute('href'), url)), p: (p?.textContent || '').replace(/^\s*WEB\s*/, '').replace(/\s+/g, ' ').replace(/Baca selengkapnya\s*$/, '').replace(/^\s*·\s*/, '').trim().slice(0, 260) };
+    }).filter(r => r && r.t && r.u && !isAd(r.u) && !/\/\/(r|rd)\.search\.yahoo|yahoo\.com\/cbclk/.test(r.u) && !seen.has(r.u) && seen.add(r.u));
+    if (!list.length && BOT.test((d.body?.textContent || '').slice(0, 4000))) throw new LoadError('bot');
+    return list;
+  }
+
+  const E = window.Engine = {
+    adblock: true, quality: 'normal', engine: 'yahoo', key: '', ENGINES, SANDBOX, WEBKIT, LoadError,
+    load, results, mend, relay, parse, search, queryOf, unwrap, abs, pic, original, icon, ytId, isAd, isPrivate, left, forget, loadHosts, _build: build,
+  };
+})();
