@@ -182,12 +182,13 @@
       if (t.frame !== f) return;
       const d = f.contentDocument;
       if (!d || !d.body || !d.getElementById('amz-base')) { if (Date.now() - t0 < 15e3) setTimeout(ready, 25); return; }
-      bind(t, d); Engine.mend(d); darken(t);
+      const tidy = () => { if (t.frame !== f) return; Engine.mend(d); if (view.mode === 'mobile') Engine.fit(d); darken(t); };
+      bind(t, d); tidy();
       const back = () => { if (t.frame !== f) return; const h = /#(.+)$/.exec(e.url); if (e.y) f.contentWindow.scrollTo(0, e.y); else if (h) jump(d, h[1]); };
-      back(); f.addEventListener('load', () => { Engine.mend(d); darken(t); back(); }, { once: true });
+      back(); f.addEventListener('load', () => { tidy(); back(); }, { once: true });
       p.onStyle((i, css) => {
         if (t.frame !== f) return;
-        const s = i < 0 ? d.getElementById('amz-base') : d.querySelector(`style[data-amz-css="${i}"]`); if (s) s.textContent = css; Engine.mend(d); darken(t);
+        const s = i < 0 ? d.getElementById('amz-base') : d.querySelector(`style[data-amz-css="${i}"]`); if (s) s.textContent = css; tidy();
       });
     };
     ready();

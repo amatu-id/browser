@@ -191,11 +191,11 @@
   const forget = () => 'caches' in window ? caches.delete(CSS_CACHE).catch(() => { }) : Promise.resolve();
 
   // ---------- the page ----------
-  const BASE_CSS = 'html,body{overflow:visible!important;position:static!important;height:auto!important}html{overflow-x:auto!important;-webkit-text-size-adjust:100%}body{min-height:100vh}' +
+  const BASE_CSS = '[data-amz-hid]{display:none!important}html,body{overflow:visible!important;position:static!important;height:auto!important}html{overflow-x:auto!important;-webkit-text-size-adjust:100%}body{min-height:100vh}' +
     '[data-aos],.wow,.lazyload,.lazyloading{opacity:1!important;visibility:visible!important;transform:none!important}img{max-width:100%}a,img{-webkit-touch-callout:none}' +
     '.amz-media{display:flex;align-items:center;justify-content:center;gap:10px;box-sizing:border-box;width:100%;max-width:100%;min-height:120px;margin:8px 0;padding:18px;border:1px solid #9aa7b4;border-radius:12px;background:#17222d center/cover no-repeat;color:#fff!important;font:600 15px/1.35 system-ui,sans-serif!important;text-decoration:none!important;cursor:pointer;text-align:center}' +
     '.amz-media span{background:rgba(10,18,26,.82);color:#fff;padding:10px 16px;border-radius:99px}';
-  const PLAIN_CSS = 'body{max-width:780px;margin:0 auto;padding:20px 18px 60px;font:17px/1.6 system-ui,sans-serif;color:#17222d;background:#fff}img{height:auto}svg:not([width]){width:1.2em;height:1.2em}a{color:#0a5ea8}';
+  const PLAIN_CSS = 'body{max-width:780px;margin:0 auto;padding:20px 18px 60px;font:17px/1.6 system-ui,sans-serif;color:#17222d;background:#fff}img{height:auto}svg:not([width]){width:1.2em;height:1.2em}a{color:#0a5ea8}body *{position:static!important;float:none!important;transform:none!important;max-width:100%;max-height:none!important}body :not(img,svg,video,svg *){height:auto!important;min-height:0!important}ul{padding:0;margin:10px 0;display:flex;flex-wrap:wrap;gap:4px 14px;list-style:none}li{margin:0}li img{max-width:120px;max-height:80px;vertical-align:middle}article,section{margin:18px 0}';
 
   const ytId = u => { const m = /(?:youtube(?:-nocookie)?\.com\/(?:watch\?(?:[^#]*&)?v=|embed\/|shorts\/|live\/|v\/)|youtu\.be\/)([\w-]{11})/.exec(u || ''); return m ? m[1] : ''; };
 
@@ -280,6 +280,83 @@
       const ps = w.getComputedStyle(p), r = p.getBoundingClientRect(); if (ps.display === 'none' || ps.visibility === 'hidden' || r.width < 60 || r.height < 40 || ps.backgroundImage !== 'none') continue;
       i.style.cssText += ';display:block!important;visibility:visible!important;opacity:1!important;width:100%!important;height:100%!important;object-fit:cover';
     }
+    // Left behind once ads and scripts are gone: tall empty boxes, and floating boxes whose close button can no longer work.
+    const H = w.innerHeight, MEDIA = 'img,svg,video,audio,canvas,picture,input,button,select,textarea,iframe,object,[data-amz],[style*="background"]';
+    const pad = parseFloat(w.getComputedStyle(d.body).paddingTop);
+    if (pad > 90 && !w.scrollY && [20, pad / 2, pad - 10].every(y => /^(BODY|HTML)$/.test((d.elementFromPoint(w.innerWidth / 2, y) || d.body).tagName))) d.body.style.setProperty('padding-top', '0', 'important');
+    for (const e of d.body.querySelectorAll('[class*="skeleton"],[class*="shimmer"],[class*="animate-pulse"],[class*="ph-item"],[class*="placeholder"]'))
+      if (!e.matches(MEDIA) && !e.textContent.trim() && !e.querySelector(MEDIA)) e.setAttribute('data-amz-hid', '');
+    for (const e of d.body.querySelectorAll('div,section,aside,ins,figure')) {
+      const h = e.offsetHeight; if (h < 70) continue;
+      const s = w.getComputedStyle(e);
+      if (s.position === 'fixed') { const r = e.getBoundingClientRect(); if (r.top > 100 && h < H * .6 && r.width * h > 8000) e.setAttribute('data-amz-hid', ''); continue; }
+      if (e.matches(MEDIA) || e.textContent.trim() || e.querySelector(MEDIA) || s.position === 'absolute') continue;
+      if ([e, ...e.querySelectorAll('*')].some(x => w.getComputedStyle(x).backgroundImage !== 'none' || w.getComputedStyle(x, '::before').content.length > 6 || w.getComputedStyle(x, '::before').backgroundImage !== 'none')) continue;
+      e.setAttribute('data-amz-hid', '');
+    }
+  }
+
+  // Some sites send the relay their desktop page even when it asks as a phone. On a phone-wide screen a fixed 1000 px layout is folded into one column here:
+  // wide boxes shrink, side-by-side columns stack, rows of links and dead carousels become swipeable.
+  const FIT_CSS = `[data-amz-f~=w]{max-width:100%!important;min-width:0!important;box-sizing:border-box!important}
+[data-amz-f~=m]{margin-left:0!important;margin-right:0!important}
+[data-amz-f~=s]{overflow-x:auto!important;-webkit-overflow-scrolling:touch;scrollbar-width:none;flex-wrap:nowrap!important;justify-content:flex-start!important;max-width:100%!important;min-width:0!important}[data-amz-f~=s]>*{flex-shrink:0!important}[data-amz-f~=s]::-webkit-scrollbar{display:none}
+[data-amz-f~=n]{transform:none!important}
+[data-amz-f~=f]{flex-wrap:wrap!important;max-width:100%!important;min-width:0!important}
+[data-amz-f~=g]{grid-template-columns:minmax(0,1fr)!important;grid-template-areas:none!important;max-width:100%!important}[data-amz-f~=g]>*{grid-column:auto!important;grid-row:auto!important;min-width:0!important}
+[data-amz-f~=c]{width:100%!important;max-width:100%!important;min-width:0!important;flex:1 1 100%!important;float:none!important;box-sizing:border-box!important}
+[data-amz-f~=p]{left:0!important;right:auto!important;max-width:100%!important}
+[data-amz-f~=u]{position:static!important}
+[data-amz-f~=t]{display:block!important;overflow-x:auto!important;max-width:100%!important}`;
+  function fit(d) {
+    const w = d.defaultView, b = d.body; if (!w || !b) return;
+    const V = w.innerWidth, root = d.documentElement; if (V > 700 || V < 200) return;
+    d.querySelectorAll('[data-amz-f]').forEach(e => e.removeAttribute('data-amz-f')); for (const e of [root, b]) e.style.removeProperty('overflow-x');
+    if (root.scrollWidth <= V * 1.12) return;                     // already made for a phone
+    if (!d.getElementById('amz-fit')) { const s = d.createElement('style'); s.id = 'amz-fit'; s.textContent = FIT_CSS; d.head.append(s); }
+    const add = (e, f) => { const a = e.getAttribute('data-amz-f') || ''; if (a.split(' ').includes(f)) return false; todo.push([e, f]); return true; };
+    const words = e => e.textContent.trim().length;
+    let todo = [];
+    for (let pass = 0; pass < 7; pass++) {
+      todo = [];
+      const walk = (e, X) => {                                  // X: width this box may use
+        for (const c of e.children) {
+          const tag = c.tagName; if (/^(STYLE|SCRIPT|TEMPLATE|LINK|META|NOSCRIPT|BR)$/i.test(tag)) continue;
+          const r = c.getBoundingClientRect(); if (!r.width && !r.height && !c.childElementCount) continue;
+          const s = w.getComputedStyle(c); if (s.display === 'none' || s.visibility === 'hidden') continue;
+          const svg = tag.toLowerCase() === 'svg', kids = [...c.children].filter(k => k.offsetWidth > 0 && !/absolute|fixed/.test(w.getComputedStyle(k).position));
+          const scrolls = /auto|scroll/.test(s.overflowX);
+          if (r.width > X + 2) {
+            if (/absolute|fixed/.test(s.position)) { add(c, 'p'); if (svg) continue; }
+            else if (tag === 'TABLE') { add(c, 't'); continue; }
+            else add(c, 'w');
+            if (svg || /^(IMG|VIDEO|IFRAME|PICTURE)$/.test(tag)) continue;
+          }
+          if (r.width <= X + 2 && (parseFloat(s.marginLeft) < -20 && r.left < -4 || parseFloat(s.marginLeft) > X * .3)) add(c, 'm');
+          if (scrolls) { if (r.width > X + 2) add(c, 's'); continue; }
+          if (/sticky|fixed/.test(s.position) && r.height > 90 && (s.position === 'sticky' || r.top < 100) && r.height < w.innerHeight * .7) add(c, 'u');
+          const inner = Math.min(X, c.clientWidth || X);
+          if (kids.length > 1) {
+            const sizes = kids.map(k => k.getBoundingClientRect()), flex = /flex/.test(s.display) && !/column/.test(s.flexDirection), grid = /grid/.test(s.display);
+            const sum = sizes.reduce((a, q) => a + q.width, 0), avg = sum / sizes.length;
+            const side = sizes.some((q, i) => { const o = sizes[i - 1]; return i && q.top < o.bottom - 8 && o.top < q.bottom - 8 && (q.left >= o.right - 12 || o.left >= q.right - 12); });
+            const far = Math.max(...sizes.map(q => q.right)) - Math.max(0, r.left);
+            if (side && far > inner + 6 && (flex || /nowrap/.test(s.whiteSpace)) && !grid) {
+              const same = sizes.filter(q => Math.abs(q.width - sizes[0].width) < 3).length;
+              if (avg < 170 && (words(c) < 60 * kids.length || kids.length > 3 && sizes.every(q => q.height < 70)) || kids.length > 2 && same >= kids.length - 1 && avg < X) { add(c, 's'); if (s.transform !== 'none') add(c, 'n'); continue; }   // links or cards: swipe
+              add(c, 'f'); kids.forEach((k, i) => { if (sizes[i].width > X * .45) add(k, 'c'); });
+            } else if (grid && side && (far > inner + 6 || avg < 120 && words(c) > 80 * kids.length)) add(c, 'g');
+            else if (side && kids.length < 7 && sizes.some((q, i) => q.width < 150 && q.height > q.width * 1.5 && words(kids[i]) > 30) && sizes.some(q => q.width > X * .4)) { if (flex) add(c, 'f'); kids.forEach(k => add(k, 'c')); }
+            else if (side && kids.length < 7) kids.forEach((k, i) => { if (sizes[i].width < 150 && sizes[i].width > 20 && words(k) > 90 && k.childElementCount || sizes[i].width < X * .72 && words(k) > 900) kids.forEach(z => { if (words(z) > 90 || z.querySelector('img')) add(z, 'c'); }), flex && add(c, 'f'); });
+          }
+          if (c.childElementCount) walk(c, inner);
+        }
+      };
+      walk(b, V);
+      if (!todo.length) break;
+      for (const [e, f] of todo) e.setAttribute('data-amz-f', ((e.getAttribute('data-amz-f') || '') + ' ' + f).trim());
+    }
+    for (const e of [root, b]) e.style.setProperty('overflow-x', 'clip', 'important');
   }
 
   // url → {html, title, blocked, url}. `late` gets the styles that arrive after the page is shown.
@@ -303,7 +380,7 @@
 
     const own = doc.createElement('style'); own.id = 'amz-base'; own.textContent = BASE_CSS; doc.head.append(own);
     const slots = sheets.slice(0, 9).map(s => { const e = doc.createElement('style'); if (s.m) e.setAttribute('media', s.m); own.before(e); return { ...s, e }; });
-    let shown = false, good = doc.querySelectorAll('style').length > slots.length + 1 ? 1 : 0;
+    let shown = false, good = !slots.length && doc.querySelectorAll('style').length > 1 ? 1 : 0;   // inline bits alone do not make a layout
     const late = [];
     const jobs = slots.map((s, i) => sheet(s.u, { mobile, signal }).then(t => {
       if (!t) return; good++;
@@ -364,6 +441,6 @@
 
   const E = window.Engine = {
     adblock: true, quality: 'normal', engine: 'yahoo', key: '', ENGINES, SANDBOX, WEBKIT, LoadError,
-    load, results, mend, relay, parse, search, queryOf, unwrap, abs, pic, original, icon, ytId, isAd, isPrivate, left, forget, loadHosts, _build: build,
+    load, results, mend, fit, relay, parse, search, queryOf, unwrap, abs, pic, original, icon, ytId, isAd, isPrivate, left, forget, loadHosts, _build: build,
   };
 })();
