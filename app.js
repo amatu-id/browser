@@ -16,7 +16,7 @@
   const me = (() => { try { return (A && A.sess && (A.sess() || {}).u) || 'tamu'; } catch { return 'tamu'; } })();
   const K = { set: 'browser.set', marks: 'browser.marks', hist: 'pt.br.hist.' + me, dl: 'pt.br.dl.' + me, tabs: 'pt.br.tabs.' + me, view: 'pt.br.view', key: 'pt.br.key' };
   const small = () => innerWidth <= 700;
-  const set = { theme: 'auto', dark: false, adblock: true, quality: 'normal', engine: 'yahoo', inc: true, vol: 100, ytq: 0, ytads: 'resmi', ...raw(K.set) }; delete set.priv;
+  const set = { theme: 'auto', dark: false, adblock: true, quality: 'normal', engine: 'yahoo', inc: true, vol: 100, ytq: 0, yt: 'bersih', ...raw(K.set) }; delete set.priv; delete set.ytads;
   const view = { mode: small() ? 'mobile' : 'desktop', orient: 'auto', zoom: 1, ...raw(K.view) };
   const TRAIL = /^pt\.br\.(hist|dl|tabs)\./, live24 = x => x && x.at > Date.now() - DAY;
   const trail = k => { try { const v = JSON.parse(sessionStorage.getItem(k)); if (v) return v; } catch { } return raw(k); };
@@ -181,7 +181,7 @@
     yt: ['Daftar YouTube sedang tidak tersedia', () => 'Server daftar video tidak menjawab. Tautan video tetap bisa diputar: tempel alamatnya di bilah atas.'],
     lokal: ['Alamat jaringan lokal', () => 'Relay tidak bisa melihat perangkat di jaringan Anda. Buka langsung.'],
     kosong: ['Situs ini tidak memberi isi', () => 'Halamannya kosong lewat relay. Biasanya karena perlu masuk akun atau memblokir pembaca otomatis. Buka langsung untuk memakainya.'],
-    bot: ['Situs ini menolak relay', () => 'Situsnya meminta bukti bahwa pengunjung bukan robot, jadi tidak bisa dibuka lewat VPN halaman. Tombol konfirmasinya tidak berfungsi di sini, jadi buka langsung atau di browser asli.'],
+    bot: ['Situs ini menolak relay', () => 'Situsnya meminta bukti bahwa pengunjung bukan robot, jadi tidak bisa dibuka lewat VPN halaman. Buka di browser asli. Bila situsnya juga diblokir operator internet (misalnya Reddit), nyalakan dulu aplikasi 1.1.1.1 (WARP).'],
     kunci: ['Kunci Jina ditolak', () => 'Periksa kunci di Pengaturan, atau kosongkan untuk memakai jalur gratis.'],
     batal: ['Pemuatan dihentikan', () => 'Muat ulang kapan saja.'],
   };
@@ -208,7 +208,15 @@
     if (new URL(url).origin === location.origin) return void window.open(url, '_blank', 'noopener');
     go(t, url, { direct: true, replace: true });
     toast('Mode langsung: situs melihat IP Anda dan iklannya tidak disaring.');
+    const e = entry(t); Play.reach(url).then(ok => { if (!ok && entry(t) === e && t === cur) blocked(url); });
   }
+  // The internet provider cuts the connection to this site: only something that covers the whole device helps
+  function blocked(url, title) {
+    sheet('Diblokir operator internet', el('p', { className: 'note', textContent: `${host(url)} tidak bisa dijangkau dari jaringan Anda. Teks dan gambarnya masih bisa lewat VPN halaman, tetapi video dan mode langsung membutuhkan VPN untuk seluruh perangkat.` }),
+      el('p', { className: 'note', textContent: 'Pasang aplikasi 1.1.1.1 (Cloudflare WARP, gratis), nyalakan, lalu muat ulang halaman ini.' }),
+      el('div', { className: 'acts', style: 'margin-top:14px' }, btn('Pasang WARP', () => window.open('https://one.one.one.one/', '_blank', 'noopener'), 'hot', 'shield'), entry(cur)?.direct && btn('Kembali ke VPN halaman', () => { shut(); go(cur, url, { replace: true, direct: false }); }, '', 'back'), title && btn('Cari videonya di YouTube', () => { shut(); ytFind(title); }, '', 'find')));
+  }
+  const ytFind = q => go(cur, 'https://www.youtube.com/results?search_query=' + encodeURIComponent(q));
 
   // ---------- a page in its frame ----------
   function frame(t, fill) {
@@ -324,7 +332,18 @@
     d.addEventListener('touchstart', e => { held = false; clearTimeout(tm); if (e.touches.length > 1) return; const c = e.touches[0]; p0 = [c.clientX, c.clientY]; tm = setTimeout(() => { if ($('#ctx').hidden && menu(e.target, ...p0)) held = true; }, 520); }, { passive: true });
     d.addEventListener('touchmove', e => { const c = e.touches[0]; if (p0 && Math.hypot(c.clientX - p0[0], c.clientY - p0[1]) > 9) clearTimeout(tm); }, { passive: true });
     d.addEventListener('touchend', () => { clearTimeout(tm); if (held) setTimeout(() => { held = false; }, 400); }, { passive: true });
-    d.addEventListener('error', e => { const i = e.target; if (i.tagName === 'IMG' && i.src.startsWith('https://images.weserv.nl/')) i.src = i.src.replace('images.weserv.nl', 'wsrv.nl'); }, true);
+    const other = i => { const n = Engine.nextPic(i.src); if (n) i.src = n; };
+    d.addEventListener('error', e => { if (e.target.tagName === 'IMG') other(e.target); }, true);
+    for (const i of d.images) if (i.complete && !i.naturalWidth && i.getAttribute('src')) other(i);      // failed before this listener was there
+    // A stalled connection gives no error at all: the picture would stay empty forever. Seen near the screen and still not here → next server.
+    const since = new WeakMap(), w = d.defaultView, watch = setInterval(() => {
+      if (!d.defaultView || t.frame?.contentDocument !== d) return clearInterval(watch); if (document.hidden || t !== cur) return;
+      const H = w.innerHeight, late = Date.now();
+      for (const i of d.images) {
+        if (i.complete || !/^https:/.test(i.src)) continue; const r = i.getBoundingClientRect(); if (r.bottom < -H / 2 || r.top > H * 1.5 || !i.getClientRects().length) continue;
+        const was = since.get(i); if (!was || was.s !== i.src) since.set(i, { s: i.src, at: late }); else if (late - was.at > 6000) other(i);
+      }
+    }, 1500);
   }
 
   // ---------- how the page is laid out: device, direction, zoom ----------
@@ -592,7 +611,7 @@
       sw('Gelapkan situs', 'Situs terang ikut menjadi gelap', set.dark, setDark),
       sw('Blokir iklan', 'Iklan, pelacak, dan spanduk cookie', set.adblock, v => { put('adblock', v); if (cur.kind === 'page') show(cur); }),
       sw('Incognito', 'Riwayat, unduhan, dan tab terhapus saat aplikasi ditutup, paling lama 24 jam', set.inc, setInc),
-      el('h3', { textContent: 'Video YouTube' }), seg([['Lancar (YouTube)', 'resmi'], ['Tanpa iklan', 'bersih']], set.ytads, v => put('ytads', v)), el('p', { className: 'note', textContent: 'Lancar memakai pemutar resmi, kadang ada iklan. Tanpa iklan memakai server sukarela yang lambat.' }),
+      el('h3', { textContent: 'Video YouTube' }), seg([['Tanpa iklan', 'bersih'], ['Pemutar YouTube', 'iklan']], set.yt, v => put('yt', v)), el('p', { className: 'note', textContent: 'Tanpa iklan memutar video lewat server sukarela, mulai beberapa detik lebih lama. Pemutar YouTube menampilkan iklan.' }),
       el('h3', { textContent: 'Gambar' }), seg([['Hemat', 'hemat'], ['Normal', 'normal'], ['Tajam', 'tajam']], set.quality, v => { put('quality', v); if (cur.kind === 'page') show(cur); }),
       el('h3', { textContent: 'Mesin pencari' }), eng,
       el('h3', { textContent: 'Kunci Jina' }), key, el('p', { className: 'note', textContent: 'Tanpa kunci: 20 permintaan per menit. Kunci sendiri dari jina.ai menaikkan batas itu. Disimpan di perangkat ini saja.' }));
@@ -639,7 +658,7 @@
   addEventListener('wheel', e => { if ((e.ctrlKey || e.metaKey) && cur?.box) { e.preventDefault(); wheelZoom(e.deltaY); } }, { passive: false });
   addEventListener('pagehide', () => { if (cur) { remember(cur); keepTabs(); } });
 
-  window.App = { set, put, toast, getVideo, paint: () => chrome(), _: { tabs, view, cur: () => cur, go, newTab, memo, layout, zoom, setMode, setOrient, full, hist: () => hist, clearAll, sweep, setInc, show } };
+  window.App = { set, put, toast, getVideo, blocked, title: () => cur.title || '', ytFind: q => { shut(); ytFind(q); }, paint: () => chrome(), _: { tabs, view, cur: () => cur, go, newTab, memo, layout, zoom, setMode, setOrient, full, hist: () => hist, clearAll, sweep, setInc, show } };
   sync(); Engine.loadHosts(); sweepDisk(); if (set.inc && 'caches' in window) caches.delete('amatu-browser-css').catch(() => { });
   setInterval(sweep, 5 * 60e3); doc.addEventListener('visibilitychange', () => { if (!doc.hidden) sweep(); });
 

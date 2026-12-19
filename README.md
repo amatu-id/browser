@@ -7,8 +7,9 @@ Browser ringan di dalam browser: https://amatu-id.github.io/browser/ (aplikasi P
 | Bagian | Jalur |
 | --- | --- |
 | Halaman dan CSS | `r.jina.ai` membuka situsnya, `engine.js` membuang skrip, iklan, pelacak, lalu menampilkannya di `<iframe srcdoc>` |
-| Gambar | `images.weserv.nl` (dikecilkan ke WebP), cadangan `wsrv.nl` |
-| YouTube | pemutar resmi (`youtube-nocookie.com`), mulai 2-3 detik. Daftar, judul, dan mode "Tanpa iklan" dari server Invidious publik (`yt.js`), lambat (sekitar 100 KB/detik) |
+| Situs yang isinya dibuat skrip | HTML tanpa kunci datang sebelum skrip berjalan, jadi sering kosong. `load()` lalu meminta mode teks relay (Markdown, skrip dijalankan, `X-Timeout`) dan `fromText()` menjadikannya halaman sederhana |
+| Gambar | `images.weserv.nl` (dikecilkan ke WebP), lalu `wsrv.nl`, lalu `i0.wp.com`. Pindah saat gagal atau macet lebih dari 6 detik (`nextPic`, pengawas di `bind`) |
+| YouTube | tanpa iklan sebagai bawaan: video, daftar, dan judul dari server Invidious publik (`yt.js`). `feed()` mengambil potongan 128 KB lewat 5 sambungan ke MediaSource, sekitar 200-400 KB/detik, mulai 4-8 detik. Pemutar resmi (ada iklan) hanya bila dipilih pengguna |
 | Video lain | `play.js`: pemutar resmi Vimeo, Dailymotion, TikTok, Facebook, Twitch, X, Spotify, SoundCloud, dan lain-lain; file MP4/WebM/MP3; siaran HLS (`lib/hls.light` bila browser tidak bisa sendiri). Video yang hanya disebut di data halaman (JSON-LD, og:video) ikut ditemukan |
 | Pencarian | Yahoo Indonesia, lalu SearXNG, lalu Bing. Hasil yang tidak cocok dengan kata kuncinya ditolak |
 | PDF | `pdf.js` + html2canvas-pro, dipotong di baris kosong |
@@ -21,7 +22,9 @@ hanya mengizinkan gambar dari relay, jadi halaman tidak bisa menghubungi situs a
 - Relay tanpa kunci: 20 permintaan per menit per IP. Kunci Jina sendiri bisa diisi di Pengaturan.
 - Skrip situs tidak dijalankan: masuk akun, belanja, formulir kirim, dan aplikasi web dibuka lewat "Buka di browser asli".
 - Tombol situs: `press()` menutup jendela konfirmasi dan membuka menu; sisanya ditawari "Buka langsung".
-- Operator internet bisa memblokir situs (XL memblokir Vimeo); pemutarnya lalu kosong dan aplikasi menampilkan petunjuk.
+- Operator internet memblokir sebagian situs (XL: Vimeo, Reddit, Archive.org, DuckDuckGo). Teks dan gambar tetap lewat relay, tetapi tidak ada relay
+  untuk video: aplikasi menawarkan pencarian di YouTube atau WARP (`barred`, `App.blocked`).
+- Hanya satu server Invidious publik yang mengizinkan API dari situs lain. Bila ia mati, video tanpa iklan ikut berhenti; pengguna ditawari pemutar beriklan.
 - Sebagian situs menolak relay (misalnya Reddit).
 - Jangan memindahkan relay ke Supabase atau Cloudflare Workers: ketentuan keduanya melarang layanan proxy/VPN, dan akun
   itu menyimpan data aplikasi lain.

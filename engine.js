@@ -6,7 +6,7 @@
 // font or style that was missed below cannot reach the site on its own: it stays empty.
 (() => {
   'use strict';
-  const RELAY = 'https://r.jina.ai/', PIC = 'https://images.weserv.nl/';
+  const RELAY = 'https://r.jina.ai/', PIC = 'https://images.weserv.nl/', PIC2 = 'https://i0.wp.com/';
   const PER_MIN = 20;                      // the relay's limit per IP without a key
   const UA = {
     desktop: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
@@ -15,7 +15,7 @@
   // WebKit delivers no events from a frame whose sandbox forbids scripts, so there the CSP alone (script-src 'none') forbids them.
   const WEBKIT = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Android/.test(navigator.userAgent);
   const SANDBOX = 'allow-same-origin allow-modals' + (WEBKIT ? ' allow-scripts' : '');
-  const CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src https://images.weserv.nl https://wsrv.nl data: blob:; media-src data: blob:; font-src data:; form-action 'none'; base-uri 'none'";
+  const CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src https://images.weserv.nl https://wsrv.nl https://i0.wp.com data: blob:; media-src data: blob:; font-src data:; form-action 'none'; base-uri 'none'";
 
   class LoadError extends Error { constructor(code, msg, wait) { super(msg || code); this.code = code; this.wait = wait || 0; } }
 
@@ -34,11 +34,12 @@
       return relay1(url, o);
     }
   }
-  async function relay1(url, { fmt = 'html', fresh = false, mobile = false, signal, ms = 45e3 } = {}) {
+  async function relay1(url, { fmt = 'html', fresh = false, mobile = false, run = 0, signal, ms = 45e3 } = {}) {
     if (left() <= 0) throw new LoadError('penuh', '', waitMs());
     calls.push(Date.now());
     const h = { 'X-Return-Format': fmt, 'X-User-Agent': mobile ? UA.mobile : UA.desktop };      // no X-Locale: it makes many sites answer with their robot wall
     if (fresh) h['X-No-Cache'] = 'true';
+    if (run) { h['X-Timeout'] = String(run); h['X-With-Shadow-Dom'] = 'true'; delete h['X-User-Agent']; }      // let the site's own scripts finish first
     if (E.key) h.Authorization = 'Bearer ' + E.key;
     const tm = new AbortController(), t = setTimeout(() => tm.abort(), ms);
     const stop = () => tm.abort();
@@ -112,11 +113,18 @@
   function pic(u, base, max) {
     u = String(u || '').trim();
     if (/^data:image\//i.test(u)) return u;
-    u = abs(u, base); if (!u) return '';
+    u = abs(u, base).replace(/(?:%20)+[\d.]+[wx]$/i, ''); if (!u) return '';      // a srcset size that stuck to the address
     if (u.startsWith(PIC)) return u;
     const [w, q] = QUALITY[E.quality] || QUALITY.normal, p = new URLSearchParams({ url: u, w: String(Math.min(max || w, w)), output: 'webp', q: String(q) });
     if (/\.gif(\?|$)/i.test(u)) p.set('n', '-1');
     return PIC + '?' + p + '&we';
+  }
+  // A picture that did not load: ask the next picture server. They are separate networks, so a site that refuses one often accepts another.
+  function nextPic(src) {
+    if (src.startsWith(PIC)) return src.replace('images.weserv.nl', 'wsrv.nl');
+    if (!src.startsWith('https://wsrv.nl/')) return '';
+    const q = new URL(src).searchParams, u = q.get('url') || ''; if (!/^https?:/.test(u)) return '';
+    const x = new URL(u); return x.search ? '' : PIC2 + x.host + x.pathname + '?w=' + (q.get('w') || 1280) + (x.protocol === 'https:' ? '&ssl=1' : '');
   }
   const original = u => PIC + '?' + new URLSearchParams({ url: u });
   const icon = host => PIC + '?' + new URLSearchParams({ url: 'https://www.google.com/s2/favicons?sz=64&domain=' + host, w: '64', output: 'png' });
@@ -219,6 +227,7 @@
 
   const ytId = u => { const m = /(?:youtube(?:-nocookie)?\.com\/(?:watch\?(?:[^#]*&)?v=|embed\/|shorts\/|live\/|v\/)|youtu\.be\/)([\w-]{11})/.exec(u || ''); return m ? m[1] : ''; };
 
+  const IMG = /^\s*(https?:)?\/{0,2}[^\s"'<>{}]+\.(jpe?g|png|webp|avif|gif)([?#\s]|$)/i;
   async function build(html, url, signal) {
     slice = performance.now();
     const doc = new DOMParser().parseFromString(html, 'text/html'); await breathe(signal);
@@ -264,6 +273,13 @@
     } else if (lost) lost.remove();
     await breathe(signal);
 
+    // the real picture of a lazy page often sits in <noscript>, next to a placeholder only a script would have replaced
+    const blank = i => { const v = i.getAttribute('src') || ''; return !v || /^data:|blank|spacer|placeholder|pixel\.|lazy|loading|transparent/i.test(v); };
+    doc.querySelectorAll('noscript').forEach(x => {
+      const i = x.querySelector('img'); if (!i || blank(i) || x.closest('head') || +i.getAttribute('width') === 1 || +i.getAttribute('height') === 1) return;
+      const o = [x.previousElementSibling, x.nextElementSibling].map(e => e && (e.matches('img') ? e : e.querySelector('img'))).find(Boolean);
+      if (!o) x.before(i); else if (blank(o) && ![...o.attributes].some(a => /^data-/.test(a.name) && IMG.test(a.value))) { for (const k of ['src', 'srcset']) if (i.getAttribute(k)) o.setAttribute(k, i.getAttribute(k)); }
+    });
     doc.querySelectorAll('script,noscript,template,object,embed,applet,frame,frameset,portal,base,meta[http-equiv],link,track').forEach(el => el.remove());
 
     let n = 0;
@@ -271,6 +287,9 @@
       if (++n % 60 === 0) await breathe(signal);
       const g = k => im.getAttribute(k) || '';
       let u = fromSet(g('data-srcset') || g('data-lazy-srcset')) || g('data-src') || g('data-lazy-src') || g('data-original') || g('data-lazy') || fromSet(g('srcset')) || g('src');
+      if (blank({ getAttribute: () => u })) {      // any other attribute that holds a picture address
+        const a = [...im.attributes].find(a => /^data-/.test(a.name) && !/^data-amz/.test(a.name) && IMG.test(a.value)); if (a) u = /\s[\d.]+[wx](,|$)/.test(a.value) ? fromSet(a.value) : a.value.trim();
+      }
       if (!u) u = fromSet(im.closest('picture')?.querySelector('source')?.getAttribute('srcset') || '');
       const raw = /^data:/i.test(u) ? '' : abs(u, base), small = +g('width') > 0 && +g('width') <= 400 ? +g('width') * 2 : 0;
       for (const k of ['srcset', 'sizes', 'data-src', 'data-srcset', 'data-lazy-src', 'data-lazy-srcset', 'data-original', 'data-lazy', 'crossorigin']) im.removeAttribute(k);
@@ -414,6 +433,53 @@
     for (const e of [root, b]) e.style.setProperty('overflow-x', 'clip', 'important');
   }
 
+  // ---------- text mode ----------
+  // Without a key the relay hands out HTML as the site sends it, before any script has run: many modern sites are empty then.
+  // Its text mode does run the scripts and gives Markdown, with every link and picture. That becomes a simple page here.
+  const esc = v => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  function inline(v) {
+    const kept = [], put = h => '\u0001' + (kept.push(h) - 1) + '\u0002', to = '\\(\\s*<?((?:[^()\\s]|\\([^()\\s]*\\))*)>?(?:\\s+"[^"]*")?\\s*\\)';
+    v = v.replace(/\\([\\`*_{}[\]()#+\-.!|>~])/g, (_, c) => put(esc(c))).replace(/`([^`]+)`/g, (_, c) => put('<code>' + esc(c) + '</code>'))
+      .replace(new RegExp('!\\[([^\\]]*)\\]' + to, 'g'), (_, a, u) => /^(https?:)?\/\//.test(u) && !/\.svg(\?|$)/i.test(u) ? put(`<img src="${esc(u)}" alt="${esc(a.replace(/^Image \d+:?\s*/, ''))}">`) : '')
+      .replace(new RegExp('\\[Video \\d+[^\\]]*\\]' + to, 'g'), (_, u) => {
+        const k = ytId(u) ? 'yt' : Play.kind(u) ? 'media' : Play.embed(u) ? 'frame' : '';
+        return k ? put(`<a class="amz-media" data-amz="${k}" href="${esc(u)}"><span>Putar video</span></a>`) : '';
+      })
+      .replace(new RegExp('\\[((?:[^\\[\\]]|\\[[^\\[\\]]*\\])*)\\]' + to, 'g'), (_, a, u) => a.trim() ? put(`<a href="${esc(u)}">`) + a + put('</a>') : '')
+      .replace(new RegExp('^([^\\[\\]]*)\\]' + to), (_, a, u) => put(`<a href="${esc(u)}">`) + (a.replace(/\u0001\d+\u0002/g, '').trim() ? a : a + ' Buka') + put('</a>')).replace(/^\s*\[(?=[^\]]*$)/, '');      // a link around a whole card, spread over several lines
+    v = esc(v).replace(/\*\*(?=\S)(.+?)\*\*/g, '<b>$1</b>').replace(/(^|[\s(>])[_*](?=\S)(.+?\S|\S)[_*](?=[\s).,;:!?<]|$)/g, '$1<i>$2</i>');
+    for (let n = 0; n < 4 && v.includes('\u0001'); n++) v = v.replace(/\u0001(\d+)\u0002/g, (_, i) => kept[i]);
+    return v;
+  }
+  function fromText(md) {
+    const at = md.indexOf('Markdown Content:'), top = at < 0 ? '' : md.slice(0, at), title = (/^Title:\s*(.*)$/m.exec(top) || [])[1] || '', out = [];
+    const lines = (at < 0 ? md : md.slice(at + 17)).split('\n'); let para = [], list = [], code = null;
+    const flat = h => h.replace(/<(?!img)[^>]*>/g, '').trim();
+    const flush = () => {
+      if (para.length) { const h = inline(para.join(' ')); if (flat(h)) out.push(`<p>${h}</p>`); para = []; }
+      if (list.length) { const li = list.map(inline).filter(flat); if (li.length) out.push(`<ul class="${li.every(x => !/<img/.test(x) && flat(x).length < 40) ? 'row' : li.filter(x => /<img/.test(x)).length * 2 > li.length ? 'grid' : ''}">${li.map(x => `<li>${x}</li>`).join('')}</ul>`); list = []; }
+    };
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i]; let m;
+      if (/^\s*```/.test(l)) { if (code) { out.push('<pre>' + esc(code.join('\n')) + '</pre>'); code = null; } else { flush(); code = []; } continue; }
+      if (code) { code.push(l); continue; }
+      if (!l.trim()) { if (para.length) flush(); continue; }
+      if ((m = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(l))) { flush(); const h = inline(m[2]); if (flat(h)) out.push(`<h${m[1].length}>${h}</h${m[1].length}>`); continue; }
+      if (para.length === 1 && /^(=+|-{3,})\s*$/.test(l)) { const h = l[0] === '=' ? 'h1' : 'h2'; out.push(`<${h}>${inline(para[0])}</${h}>`); para = []; continue; }
+      if (/^\s*([-*_]\s*){3,}$/.test(l)) { flush(); out.push('<hr>'); continue; }
+      if (/^\s*\|.*\|\s*$/.test(l)) { flush(); const rows = []; for (; i < lines.length && /^\s*\|/.test(lines[i]); i++) if (!/^[\s|:-]+$/.test(lines[i])) rows.push('<tr>' + lines[i].trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(c => `<td>${inline(c.trim())}</td>`).join('') + '</tr>'); i--; out.push(`<div class="wide"><table>${rows.join('')}</table></div>`); continue; }
+      if ((m = /^\s*(?:[*+-]|\d+[.)])\s+(.*)$/.exec(l))) { if (para.length) flush(); if (/^\[[ x]\]/i.test(m[1])) continue; list.push(m[1]); continue; }
+      if ((m = /^\s*>\s?(.*)$/.exec(l))) { flush(); const h = inline(m[1]); if (flat(h)) out.push(`<blockquote>${h}</blockquote>`); continue; }
+      if (list.length) { if (/^\s{2,}/.test(l)) { list[list.length - 1] += ' ' + l.trim(); continue; } flush(); }
+      para.push(l.trim());
+    }
+    flush();
+    return `<!DOCTYPE html><html><head><title>${esc(title)}</title><meta name="viewport" content="width=device-width, initial-scale=1"></head><body class="amz-text">${out.join('\n')}</body></html>`;
+  }
+  const TEXT_CSS = 'body.amz-text{max-width:820px;margin:0 auto;padding:18px 18px 70px;font:17px/1.6 system-ui,sans-serif;color:#17222d;background:#fff;overflow-wrap:anywhere}.amz-text h1,.amz-text h2,.amz-text h3{line-height:1.25;margin:1.3em 0 .5em}.amz-text a{color:#0a5ea8;text-decoration:none}.amz-text a+a{margin-left:.5em}.amz-text p{margin:.7em 0}' +
+    '.amz-text img{display:inline-block;height:auto;max-height:80vh;border-radius:8px;vertical-align:middle}.amz-text ul{padding-left:1.2em}.amz-text ul.row{list-style:none;padding:0;display:flex;flex-wrap:wrap;gap:6px 16px}.amz-text ul.grid{list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:14px}' +
+    '.amz-text blockquote{margin:.6em 0;padding-left:14px;border-left:3px solid #c9d3dc}.amz-text pre,.amz-text .wide{overflow-x:auto}.amz-text td{border:1px solid #d5dde4;padding:6px 10px}';
+
   // url → {html, title, blocked, url}. `late` gets the styles that arrive after the page is shown.
   async function load(url, { fresh, mobile, signal, step = () => { } } = {}) {
     const host = new URL(url).hostname;
@@ -425,15 +491,22 @@
     const read = async anew => {
       const raw = await relay(url, { fresh: anew, mobile, signal }); await ads; step(.6);
       const b = await build(raw, url, signal), n = b.text.length;
-      b.bad = n < 20 && !b.doc.images.length ? 'kosong' : n < 1500 && BOT.test(b.title + ' ' + b.text) ? 'bot' : '';
+      const shell = n < 600 && b.doc.images.length < 3;      // only the frame of a page that its scripts would have filled
+      b.thin = shell && (n < 200 || /javascript/i.test(b.text));
+      b.bad = n < 20 && !b.doc.images.length || b.thin && /javascript/i.test(b.text) ? 'kosong' : n < 1500 && BOT.test(b.title + ' ' + b.text) ? 'bot' : '';
       return b;
     };
     let got = await read(fresh || mobile);
+    if (got.bad === 'kosong' || !got.bad && got.thin) {
+      step(.4);
+      const alt = await relay(url, { fmt: 'markdown', fresh: true, run: 15, signal, ms: 40e3 }).then(t => build(fromText(t), url, signal)).catch(x => { if (x.code === 'batal' || x.code === 'penuh' && got.bad) throw x; return null; });
+      if (alt && !(alt.text.length < 1500 && BOT.test(alt.title + ' ' + alt.text)) && alt.text.length + alt.doc.images.length * 150 > Math.max(150, got.text.length * 1.3)) { got = alt; got.asText = true; }
+    }
     if (got.bad && (fresh || mobile)) got = await read(false);
     if (got.bad) throw new LoadError(got.bad);
     const { doc, title, sheets, blocked } = got;
 
-    const own = doc.createElement('style'); own.id = 'amz-base'; own.textContent = BASE_CSS; doc.head.append(own);
+    const own = doc.createElement('style'); own.id = 'amz-base'; own.textContent = BASE_CSS + (got.asText ? TEXT_CSS : ''); doc.head.append(own);
     const slots = sheets.slice(0, 9).map(s => { const e = doc.createElement('style'); if (s.m) e.setAttribute('media', s.m); own.before(e); return { ...s, e }; });
     let shown = false, good = !slots.length && doc.querySelectorAll('style').length > 1 ? 1 : 0;   // inline bits alone do not make a layout
     const late = [];
@@ -446,7 +519,7 @@
     let done = 0; jobs.forEach(j => j.then(() => { done++; if (!shown) step(.6 + .35 * done / jobs.length); }));
     await Promise.race([Promise.all(jobs), new Promise(r => setTimeout(r, 4000))]);
     if (signal && signal.aborted) throw new LoadError('batal');
-    const plain = !good;
+    const plain = !good && !got.asText;
     if (plain) own.textContent += PLAIN_CSS;
     const html = () => '<!DOCTYPE html>' + doc.documentElement.outerHTML, before = done;
     const out = { url, title: title || host.replace(/^www\./, ''), blocked, plain, html: html(), onStyle: f => late.push(f) };
@@ -496,6 +569,6 @@
 
   const E = window.Engine = {
     keep: false, adblock: true, quality: 'normal', engine: 'yahoo', key: '', ENGINES, SANDBOX, WEBKIT, LoadError,
-    load, results, mend, fit, relay, parse, search, queryOf, unwrap, abs, pic, original, icon, ytId, isAd, isPrivate, left, forget, loadHosts, _build: build,
+    load, results, mend, fit, relay, parse, search, queryOf, unwrap, abs, pic, nextPic, original, icon, ytId, isAd, isPrivate, left, forget, loadHosts, _build: build, _fromText: fromText,
   };
 })();

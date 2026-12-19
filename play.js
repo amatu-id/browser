@@ -55,6 +55,22 @@
   let hls = null;                          // only fetched for browsers that cannot play a stream themselves
   const hlsLib = () => window.Hls ? Promise.resolve(window.Hls) : hls || (hls = new Promise((ok, no) => { const s = el('script', { src: 'lib/hls.light.min.js?v=1.7.3', onload: () => ok(window.Hls), onerror: () => { hls = null; s.remove(); no(new Error('hls')); } }); document.head.append(s); }));
 
+  // Can this device reach that server at all? Asked three times, because phone networks drop single connections.
+  async function reach(u) {
+    let o; try { o = new URL(u).origin; } catch { return true; }
+    for (let i = 0; i < 3; i++) {
+      if (await fetch(o + '/favicon.ico', { mode: 'no-cors', credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(8000) }).then(() => true, () => false)) return true;
+      await new Promise(r => setTimeout(r, 900));
+    }
+    return navigator.onLine === false;      // without any internet nothing is blocked
+  }
+  // The name of a video whose player cannot be reached, so it can be looked for on YouTube
+  async function nameOf(item, url) {
+    const m = /player\.vimeo\.com\/video\/(\d+)/.exec(item.src || '');
+    if (m) try { return JSON.parse(await Engine.relay('https://vimeo.com/api/oembed.json?url=https://vimeo.com/' + m[1], { fmt: 'text', ms: 12e3 })).title || ''; } catch { }
+    const t = App.title(); return /^Video /.test(t) || t === url ? '' : t;
+  }
+
   // item: {src} for an embed player or {media, kind, poster} for a file. Never leaves a black box behind: it plays or says why not.
   function box(item, url) {
     const root = el('div', { className: 'player' + (item.kind === 'audio' ? ' sound' : '') }), msg = el('div', { className: 'msg' });
@@ -62,28 +78,31 @@
     const out = () => window.open(url || item.src || item.media, '_blank', 'noopener');
     const spin = text => msg.replaceChildren(el('i', { className: 'spin' }), text ? el('p', { textContent: text }) : '');
     const say = (text, again) => msg.replaceChildren(el('div', { className: 'why' }, el('p', { textContent: text }), el('div', { className: 'acts' }, again && el('button', { type: 'button', className: 'btn', textContent: 'Coba lagi', onclick: again }), el('button', { type: 'button', className: 'btn hot', textContent: 'Buka di browser asli', onclick: out }))));
+    const barred = async () => {             // the provider blocks the server of this video
+      const h = new URL(item.src || item.media).hostname, t = await nameOf(item, url).catch(() => ''); if (dead) return;
+      root.querySelector('iframe')?.style.setProperty('visibility', 'hidden');      // a cut-off frame is a white sheet
+      msg.replaceChildren(el('div', { className: 'why' }, el('p', { textContent: `Video ini ada di ${h}, yang diblokir operator internet Anda.` }), el('div', { className: 'acts' },
+        t && el('button', { type: 'button', className: 'btn hot', textContent: 'Cari di YouTube', onclick: () => App.ytFind(t) }), el('button', { type: 'button', className: 'btn' + (t ? '' : ' hot'), textContent: 'Cara membukanya', onclick: () => App.blocked(url || item.src || item.media, t) }))));
+    };
     const low = (text, again) => { say(text, again); msg.firstChild.classList.add('low'); };
     let dead = false, tm = 0;
 
     if (item.src) {
       const f = el('iframe', { title: item.name || 'Pemutar', allow: 'autoplay; fullscreen; encrypted-media; picture-in-picture; clipboard-write', allowFullscreen: true, referrerPolicy: 'strict-origin-when-cross-origin' });
       if (item.lock) f.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-presentation');   // a player we do not know: it may not steer this app
-      const clear = () => { clearTimeout(tm); msg.replaceChildren(); };
-      spin('Memuat pemutar'); tm = setTimeout(() => { if (!dead) say('Pemutar ini lama menjawab.', () => { spin(); f.src = item.src; }); }, 15e3);
+      let fine = false, up = false;      // a cut-off frame also reports `load`: show it only once its server has answered
+      const clear = () => { up = true; if (!fine) return; clearTimeout(tm); f.style.removeProperty('visibility'); msg.replaceChildren(); }, pass = () => { fine = true; if (up) clear(); };
+      f.style.visibility = 'hidden';
+      spin('Memuat pemutar'); tm = setTimeout(() => { if (!dead) say('Pemutar ini lama menjawab.', () => { spin(); pass(); f.src = item.src; }); }, 15e3);
       f.addEventListener('load', clear); f.src = item.src; root.append(f, msg);
       // A frame that was cut off or blocked stays empty without any error, so ask the server itself, three times: phone
       // networks drop single connections. Even then only a strip is shown, never instead of the player: the answer can be wrong.
-      (async () => {
-        let o; try { o = new URL(item.src); } catch { return; }
-        for (let i = 0; i < 3; i++) {
-          const good = await fetch(o.origin + '/favicon.ico', { mode: 'no-cors', credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(8000) }).then(() => true, () => false);
-          if (dead) return; if (good) { if (i) f.src = item.src; return; }
-          await new Promise(r => setTimeout(r, 900)); if (dead) return;
-        }
-        clear(); low(navigator.onLine === false ? 'Tidak ada koneksi internet.' : `Pemutarnya kosong? ${o.hostname} sulit dijangkau: koneksi terputus atau diblokir operator internet.`, () => { msg.replaceChildren(); f.src = item.src; });
-      })();
+      fetch(new URL('/favicon.ico', item.src), { mode: 'no-cors', credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(8000) }).then(pass, () => reach(item.src).then(ok => {
+        if (dead) return; if (ok && navigator.onLine !== false) { pass(); f.src = item.src; return; }
+        clearTimeout(tm); if (navigator.onLine === false) low('Tidak ada koneksi internet.', () => { msg.replaceChildren(); pass(); f.src = item.src; }); else barred();
+      }));
       const gone = () => { f.removeEventListener('load', clear); f.src = 'about:blank'; };
-      return { root, reload() { msg.replaceChildren(); f.src = item.src; }, stop() { dead = true; clearTimeout(tm); gone(); }, pause() { } };
+      return { root, reload() { if (fine) f.src = item.src; else { spin('Memuat pemutar'); f.src = item.src; reach(item.src).then(ok => { if (dead) return; if (ok) { pass(); f.src = item.src; } else barred(); }); } }, stop() { dead = true; clearTimeout(tm); gone(); }, pause() { } };
     }
 
     const media = location.protocol === 'https:' ? item.media.replace(/^http:/, 'https:') : item.media, v = el(item.kind === 'audio' ? 'audio' : 'video', { controls: true, playsInline: true, preload: 'metadata' });
@@ -101,7 +120,7 @@
     const drop = () => { lib?.destroy(); lib = null; clearTimeout(tm); };
     const next = () => {
       drop(); if (dead) return;
-      if (++step >= ways.length) { v.removeAttribute('src'); return say('Media ini tidak bisa diputar di sini. Pemiliknya mungkin hanya mengizinkannya di situs asli.', () => { step = -1; next(); }); }
+      if (++step >= ways.length) { v.removeAttribute('src'); say('Media ini tidak bisa diputar di sini. Pemiliknya mungkin hanya mengizinkannya di situs asli.', () => { step = -1; next(); }); reach(media).then(ok => { if (!ok && !dead && step >= ways.length) barred(); }); return; }
       spin(); tm = setTimeout(() => { if (!dead && v.readyState < 1) next(); }, 14e3);
       Promise.resolve().then(ways[step]).then(() => v.play()).catch(x => { if (!dead && x && x.message === 'hls') next(); else if (x && x.name === 'NotAllowedError') msg.replaceChildren(); });
     };
@@ -139,5 +158,5 @@
     return list.sort((a, b) => rank(a) - rank(b));
   }
 
-  window.Play = { of, embed, kind, box, find };
+  window.Play = { reach, of, embed, kind, box, find };
 })();

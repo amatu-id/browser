@@ -1,7 +1,8 @@
-// Amatu Browser · YouTube. Videos play in YouTube's own embed player: it starts at once and adapts to the connection.
-// Lists, titles and the optional ad-free player come from a public Invidious server. That server also carries the video
-// itself, so Google does not see this device, but it is a volunteer's machine: measured at about 100 KB/s (2026-12-19).
-// It offers picture and sound apart: <video> plays the picture, <audio> follows it.
+// Amatu Browser · YouTube without ads. Lists, titles and the video itself come from a public Invidious server, so there is
+// no advert to show and Google does not see this device. It is a volunteer's machine: one connection gives about 75 KB/s,
+// several together about 400 KB/s (2026-12-19). So `feed` fetches small pieces over a few connections, never more than
+// AHEAD seconds in advance. Browsers without MediaSource get picture and sound apart: <audio> follows <video>.
+// YouTube's own player (with adverts) only starts when the viewer asks for it.
 (() => {
   'use strict';
   const HOME = ['https://yt.chocolatemoo53.com'];
@@ -71,18 +72,96 @@
     return api;
   }
 
-  // The ad-free player. `give` runs when it cannot keep up, so the caller can fall back.
-  function player(v, give) {
+  // ---------- the ad-free stream: fragmented MP4 pieces put together in one <video> ----------
+  const MS = window.MediaSource || window.ManagedMediaSource, LINES = 5, AHEAD = 60, PIECE = 131072;      // iPhones only have the managed kind
+  const canFeed = (...f) => !!MS && f.every(x => x && x.init && x.index && MS.isTypeSupported(x.type));
+  const span = s => s.split('-').map(Number);
+  function sidx(buf, base) {                // the file's table of contents → [{a, b, t0, t1}]: bytes and seconds of every fragment
+    const d = new DataView(buf), v = d.getUint8(8), scale = d.getUint32(16), u64 = o => d.getUint32(o) * 4294967296 + d.getUint32(o + 4);
+    let t = v ? u64(20) : d.getUint32(20), a = base + (v ? u64(28) : d.getUint32(24)), o = v ? 36 : 28; const n = d.getUint16(o + 2), out = []; o += 4;
+    for (let i = 0; i < n; i++, o += 12) { const size = d.getUint32(o) & 0x7fffffff, len = d.getUint32(o + 4); out.push({ a, b: a + size - 1, t0: t / scale, t1: (t + len) / scale }); a += size; t += len; }
+    return out;
+  }
+  function feed(vid, formats, at, broke) {
+    const ms = new MS(), link = URL.createObjectURL(ms); let dead = false, busy = 0;
+    const tracks = formats.map(f => ({ f, url: new URL(f.url, good).href, q: [], segs: [], i: 0, off: 0, sb: null, ctl: new AbortController(), redo: false, at: 0 }));
+    const end = () => Math.max(...tracks.map(t => t.segs.length ? t.segs[t.segs.length - 1].t1 : 0)), now = () => vid.readyState ? vid.currentTime : at;
+    const die = x => { if (!dead) { stop(); broke(x); } };
+    async function get(url, a, b, sig) {
+      for (let n = 0; ; n++) {
+        try {
+          const tm = AbortSignal.timeout(25e3), r = await fetch(url, { headers: { Range: `bytes=${a}-${b}` }, credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.any ? AbortSignal.any([sig, tm]) : sig });
+          if (r.status !== 206) throw Object.assign(new Error('http ' + r.status), { hard: r.status === 403 || r.status === 410 });
+          const d = await r.arrayBuffer(); if (d.byteLength !== b - a + 1) throw new Error('cut'); return d;
+        } catch (x) { if (sig.aborted || dead || x.hard || n >= 3) throw x; await new Promise(r => setTimeout(r, 500 * (n + 1))); }
+      }
+    }
+    const has = (t, a, b = a) => { const r = t.sb.buffered; for (let i = 0; i < r.length; i++) if (r.start(i) <= a && r.end(i) >= b) return true; return false; };
+    const whole = (t, s) => s.t1 - s.t0 > .4 && has(t, s.t0 + .15, s.t1 - .15);
+    const next = t => { while (t.i < t.segs.length && !t.off && whole(t, t.segs[t.i])) t.i++; return t.segs[t.i]; };
+    function grab(t, s) {                   // one more piece of fragment s, put in line before it arrives so the order stays right
+      const a = s.a + t.off, b = Math.min(s.b, a + PIECE - 1), p = { buf: null }, ctl = t.ctl; t.q.push(p); busy++;
+      if (b >= s.b) { t.i++; t.off = 0; } else t.off += PIECE;
+      get(t.url, a, b, ctl.signal).then(d => { p.buf = d; }, x => { if (!ctl.signal.aborted) die(x); }).finally(() => { busy--; pump(); });
+    }
+    function restart(t) {                   // the viewer jumped: forget what is on its way and begin at the new place
+      t.ctl.abort(); t.ctl = new AbortController(); t.q = t.q.filter(p => p.head); t.off = 0; t.at = Date.now();
+      const c = now(), k = t.segs.findIndex(s => s.t1 > c + .01); t.i = k < 0 ? t.segs.length : k;
+      try { if (ms.readyState === 'open') t.sb.abort(); t.redo = false; } catch { t.redo = true; }
+    }
+    function tidy(t, gap) {                 // drop what was watched already; memory on phones is small
+      const r = t.sb.buffered, c = now() - gap; if (t.sb.updating || !r.length || r.start(0) >= c - 8) return false;
+      try { t.sb.remove(0, c); return true; } catch { return false; }
+    }
+    function push(t) {
+      if (!t.sb || t.sb.updating) return; if (t.redo) { try { t.sb.abort(); } catch { } t.redo = false; }
+      if (tidy(t, 40) || !t.q.length || !t.q[0].buf) return;
+      try { t.sb.appendBuffer(t.q[0].buf); t.q.shift(); } catch (x) { if (x.name === 'QuotaExceededError') tidy(t, 6); else die(x); }
+    }
+    function pump() {
+      if (dead || tracks.some(t => !t.sb)) return; tracks.forEach(push); if (dead) return;
+      while (busy < LINES) {
+        const [t, s] = tracks.map(t => [t, next(t)]).filter(x => x[1]).sort((a, b) => a[1].t0 - b[1].t0)[0] || [];
+        if (!t || s.t0 > now() + AHEAD || t.q.length > 16) break; grab(t, s);
+      }
+      if (ms.readyState === 'open' && tracks.every(t => !next(t) && !t.q.length && !t.sb.updating)) try { ms.endOfStream(); } catch { }
+    }
+    const jump = () => { if (dead || tracks.some(t => !t.sb)) return; const c = now(); for (const t of tracks) if (!has(t, c) || (t.segs[t.i] || { t0: 0 }).t0 < c - 12) restart(t); pump(); };
+    const beat = setInterval(() => {        // also heals: the browser itself may have thrown pieces away
+      if (dead) return; const c = now();
+      if (vid.readyState && vid.readyState < 3 && c < end() - .5) for (const t of tracks) if (t.sb && !t.q.length && Date.now() - t.at > 5000 && !has(t, c) && !has(t, c + .3) && (t.segs[t.i]?.t0 ?? 1e9) > c) restart(t);
+      pump();
+    }, 1000);
+    function stop() { dead = true; clearInterval(beat); vid.removeEventListener('seeking', jump); tracks.forEach(t => t.ctl.abort()); URL.revokeObjectURL(link); }
+    ms.addEventListener('sourceopen', async () => {
+      if (tracks[0].segs.length || dead) return;
+      try {
+        await Promise.all(tracks.map(async t => {
+          const [ia, ib] = span(t.f.init), [xa, xb] = span(t.f.index), d = await get(t.url, 0, xb, t.ctl.signal);
+          t.q.push({ buf: d.slice(ia, ib + 1), head: true }); t.segs = sidx(d.slice(xa, xb + 1), xb + 1); if (!t.segs.length) throw new Error('sidx');
+        }));
+        if (dead) return; ms.duration = end();
+        for (const t of tracks) { t.sb = ms.addSourceBuffer(t.f.type); t.i = Math.max(0, t.segs.findIndex(s => s.t1 > at)); t.sb.addEventListener('updateend', pump); }
+        vid.addEventListener('seeking', jump); pump();
+      } catch (x) { die(x); }
+    });
+    if (at) vid.addEventListener('loadedmetadata', () => { if (!dead) vid.currentTime = at; }, { once: true });
+    vid.disableRemotePlayback = true; vid.src = link;
+    return { stop };
+  }
+
+  // The ad-free player. `give` runs with the time reached when it cannot go on, so the caller can try again.
+  function player(v, give, from = 0) {
     const mp4 = (v.adaptiveFormats || []).filter(f => /^video\/mp4; codecs="avc1/.test(f.type)), best = new Map();
     for (const f of mp4) { const q = parseInt(f.qualityLabel); if (q && q <= 1080 && !best.has(q)) best.set(q, f); }
-    const sound = (v.adaptiveFormats || []).find(f => f.itag == 140) || (v.adaptiveFormats || []).find(f => /^audio\/mp4/.test(f.type));
-    const whole = (v.formatStreams || [])[0], solo = !best.size || !sound;
-    if (!whole && solo) return null;
+    const a140 = (v.adaptiveFormats || []).filter(f => f.itag == 140), sound = a140.find(f => !/dubbed|descriptive|drc/i.test(f.url)) || a140[0] || (v.adaptiveFormats || []).find(f => /^audio\/mp4/.test(f.type));
+    const mse = best.size > 0 && canFeed(...best.values(), sound), whole = (v.formatStreams || [])[0], solo = mse || !best.size || !sound;      // solo: one element carries picture and sound
+    if (!whole && solo && !mse) return null;
     const root = el('div', { className: 'player', tabIndex: 0 }), fix = u => new URL(u, good).href;
     const vid = el('video', { playsInline: true, preload: 'auto', poster: thumb(v.videoId) }), au = el('audio', { preload: 'auto' });
-    const want = Math.min(1080, App.set.ytq || 360);          // this server is slow: start low, the viewer may raise it
+    const want = Math.min(1080, App.set.ytq || (mse && innerWidth > 700 ? 480 : 360));          // the server is modest: start in the middle, the viewer may raise it
     let q = [...best.keys()].sort((a, b) => b - a).find(x => x <= want) || [...best.keys()][0], dead = false, fails = 0, idle = 0;
-    let on = true, ours = 0, jumped = 0, seen = false, late = 0;  // on: the viewer wants it to play; ours: pauses made here while one half is loading
+    let fd = null, on = true, ours = 0, jumped = 0, seen = false, late = 0, dry = 0;  // on: the viewer wants it to play; ours: pauses made here while one half is loading
     const len = () => vid.duration || v.lengthSeconds || 0;
     const msg = el('div', { className: 'msg' }), big = el('button', { type: 'button', className: 'big', ariaLabel: 'Putar' }, ic('play')), spin = el('i', { className: 'spin' });
     const bp = el('button', { type: 'button', ariaLabel: 'Putar atau jeda' }, ic('play')), seek = el('input', { type: 'range', min: 0, max: 1000, value: 0, ariaLabel: 'Posisi video' }), time = el('span', { textContent: '0:00' });
@@ -101,6 +180,8 @@
     function tick() {
       if (dead) return; draw();
       if (!on) return;
+      // too slow for this quality: go one step down by itself instead of stopping again and again
+      if (ok(vid) || vid.seeking || document.hidden || !seen) dry = 0; else if (!dry) dry = Date.now(); else if (mse && Date.now() - dry > 9000) { dry = 0; if (lower()) return; }
       if (vid.ended) { on = false; halt(au); return draw(); }
       if (solo) { if (vid.paused && ok(vid)) start(vid); return; }
       if (ok(vid) && ok(au) && !vid.seeking && !au.seeking) {
@@ -110,9 +191,10 @@
         if (vid.paused) start(vid); if (au.paused && !au.ended) start(au);
       } else for (const m of [vid, au]) { if (ok(m)) halt(m); else if (m.paused) start(m); }      // phones only load what is told to play
     }
-    const src = at => { vid.src = fix(solo ? whole.url : best.get(q).url); if (!solo && !au.getAttribute('src')) au.src = fix(sound.url); if (at) { vid.currentTime = at; if (!solo) au.currentTime = at; } start(vid); if (!solo) start(au); watch(); };
-    const watch = () => { clearTimeout(late); late = setTimeout(() => { if (!dead && on && !seen) fall(); }, 14e3); };
-    const fall = () => { if (dead) return; stop(); give(vid.currentTime || 0); };
+    const lower = () => { const k = [...best.keys()].filter(x => x < q).sort((a, b) => b - a)[0]; if (!k) return false; q = k; sel.value = k; ours = Date.now(); src(vid.currentTime); App.toast('Koneksi lambat. Kualitas diturunkan ke ' + k + 'p.'); return true; };
+    const src = (at = 0) => { if (mse) { fd?.stop(); fd = feed(vid, [best.get(q), sound], at, broke); start(vid); return watch(); } vid.src = fix(solo ? whole.url : best.get(q).url); if (!solo && !au.getAttribute('src')) au.src = fix(sound.url); if (at) { vid.currentTime = at; if (!solo) au.currentTime = at; } start(vid); if (!solo) start(au); watch(); };
+    const watch = () => { clearTimeout(late); late = setTimeout(() => { if (!dead && on && !seen) fall(); }, mse ? 25e3 : 14e3); };
+    const fall = () => { if (dead) return; const t = vid.currentTime || from; stop(); give(t); };
     const toggle = () => { on = !on; if (on) { if (vid.ended) { vid.currentTime = 0; au.currentTime = 0; } start(vid); if (!solo) start(au); } else { halt(vid); halt(au); } draw(); };
     const move = t => { t = Math.max(0, Math.min(len(), t)); vid.currentTime = t; if (!solo) au.currentTime = t; jumped = Date.now(); tick(); };
     vid.addEventListener('pause', () => { if (Date.now() - ours > 400 && !vid.ended && !vid.seeking && !dead) { on = false; halt(au); } draw(); });   // paused from outside: headset, lock screen
@@ -120,7 +202,7 @@
     for (const m of [vid, au]) for (const t of ['waiting', 'canplay', 'seeked', 'ended', 'playing']) m.addEventListener(t, tick);
     vid.addEventListener('timeupdate', () => { if (!seek.matches(':active')) seek.value = len() ? vid.currentTime / len() * 1000 : 0; time.textContent = clock(vid.currentTime) + ' / ' + clock(len()); });
     const beat = setInterval(tick, 400);
-    const broke = () => { if (dead) return; if (fails++ < 1) { const t = vid.currentTime; setTimeout(() => { if (!dead) { au.removeAttribute('src'); src(t); } }, 900); } else fall(); };
+    const broke = () => { if (dead) return; if (fails++ < 1) { const t = vid.currentTime || from; setTimeout(() => { if (!dead) { au.removeAttribute('src'); src(t); } }, 900); } else fall(); };
     vid.addEventListener('error', () => { if (vid.getAttribute('src')) broke(); }); au.addEventListener('error', () => { if (au.getAttribute('src')) broke(); });
     seek.onchange = () => move(seek.value / 1000 * len()); seek.oninput = () => { time.textContent = clock(seek.value / 1000 * len()) + ' / ' + clock(len()); };
     vol.oninput = () => { out.muted = false; out.volume = vol.value / 100; App.put('vol', +vol.value); bm.replaceChildren(ic(+vol.value ? 'vol' : 'mute')); };
@@ -134,8 +216,8 @@
       if (/INPUT|SELECT/.test(e.target.tagName)) return;
       if (e.key === ' ' || e.key === 'k') { if (e.target.tagName !== 'BUTTON') { e.preventDefault(); toggle(); } } else if (e.key === 'ArrowRight') move(vid.currentTime + 10); else if (e.key === 'ArrowLeft') move(vid.currentTime - 10); else if (e.key === 'f') bf.click(); else if (e.key === 'm') bm.click();
     });
-    function stop() { dead = true; clearTimeout(idle); clearTimeout(late); clearInterval(beat); for (const m of [vid, au]) { m.pause(); m.removeAttribute('src'); m.load(); } }
-    src(); wake(); draw();
+    function stop() { dead = true; clearTimeout(idle); clearTimeout(late); clearInterval(beat); fd?.stop(); for (const m of [vid, au]) { m.pause(); m.removeAttribute('src'); m.load(); } }
+    src(from); wake(); draw();
     return { root, stop, pause: () => { on = false; halt(vid); halt(au); draw(); }, vid, au };
   }
 
@@ -160,22 +242,25 @@
       const seat = el('div'), h1 = el('h1', { textContent: 'Video YouTube' }), by = el('p', { className: 'note' }), side = el('div', { className: 'vids' }), acts = el('div', { className: 'acts', style: 'margin-top:12px' });
       const btn = (i, t, f) => el('button', { type: 'button', className: 'btn', onclick: f }, ic(i), t), live = { title: 'Video YouTube', player: null, stop() { gone = true; live.player?.stop(); }, pause() { live.player?.pause(); } };
       let gone = false, tried = false, turn = 0;
-      const info = api('videos/' + id + '?local=true&region=ID', signal).then(v => { v.videoId = id; return v; }); info.catch(() => { });
+      const ask = () => api('videos/' + id + '?local=true&region=ID', signal).then(v => { v.videoId = id; return v; }), info = ask(); info.catch(() => { });
       const out = () => window.open('https://www.youtube.com/watch?v=' + id, '_blank', 'noopener');
       const use = p => { live.player?.stop(); live.player = p; live.open = !p.vid; seat.replaceChildren(p.root); App.paint(); };      // open: this device talks to YouTube itself
-      const bar = clean => acts.replaceChildren(btn(clean ? 'play' : 'shield', clean ? 'Pakai pemutar YouTube' : 'Putar tanpa iklan', () => clean ? normal() : pure()), btn('out', 'Buka di YouTube', out), btn('down', 'Unduh MP4 atau MP3', () => App.getVideo(url)));
+      const bar = clean => acts.replaceChildren(btn(clean ? 'play' : 'shield', clean ? 'Pemutar YouTube (ada iklan)' : 'Putar tanpa iklan', () => clean ? normal() : pure()), btn('out', 'Buka di YouTube', out), btn('down', 'Unduh MP4 atau MP3', () => App.getVideo(url)));
       const wall = text => { live.player?.stop(); live.player = null; seat.replaceChildren(el('div', { className: 'player' }, el('div', { className: 'msg' }, el('div', { className: 'why' }, el('p', { textContent: text }), el('div', { className: 'acts' }, el('button', { type: 'button', className: 'btn hot', textContent: 'Buka di YouTube', onclick: out })))))); };
       const normal = () => { turn++; bar(false); use(official(id, live.title, code => { if (gone) return; if (code === 100) wall('Video ini sudah dihapus atau bersifat pribadi.'); else if (tried) wall('Pemilik video ini hanya mengizinkannya diputar di YouTube.'); else { App.toast('Video ini dilarang di luar YouTube. Mencoba jalur tanpa iklan.'); pure(); } })); };
-      const pure = async () => {
-        const my = ++turn; tried = true; bar(true); live.player?.stop(); live.player = null;
-        seat.replaceChildren(el('div', { className: 'player' }, el('div', { className: 'msg' }, el('i', { className: 'spin' }))));
-        const back = () => { if (gone || my !== turn) return; App.toast('Server tanpa iklan terlalu lambat. Diputar lewat YouTube.'); normal(); };
-        const v = await Promise.race([info.catch(() => null), new Promise(r => setTimeout(r, 12e3, null))]);
-        if (gone || my !== turn) return;
-        const p = v && player(v, back); if (p) use(p); else back();
+      // Never falls back to the player with adverts by itself: the viewer decides.
+      const stuck = (text, at) => { live.player?.stop(); live.player = null; seat.replaceChildren(el('div', { className: 'player' }, el('div', { className: 'msg' }, el('div', { className: 'why' }, el('p', { textContent: text }), el('div', { className: 'acts' },
+        el('button', { type: 'button', className: 'btn hot', textContent: 'Coba lagi', onclick: () => pure(1, at) }), el('button', { type: 'button', className: 'btn', textContent: 'Putar dengan iklan', onclick: () => normal() })))))); };
+      const pure = async (n = 0, at = 0) => {      // n: how often it was tried already
+        const my = ++turn, stale = () => gone || my !== turn; tried = true; bar(true); live.player?.stop(); live.player = null; live.open = false;
+        seat.replaceChildren(el('div', { className: 'player' }, el('div', { className: 'msg' }, el('i', { className: 'spin' })))); App.paint();
+        const v = await Promise.race([(n ? ask() : info).catch(() => null), new Promise(r => setTimeout(r, 15e3, null))]); if (stale()) return;
+        if (v && v.liveNow) return stuck('Siaran langsung belum bisa diputar tanpa iklan.', 0);
+        const p = v && player(v, t => { if (stale()) return; if (n < 2) pure(n + 1, t); else stuck('Server tanpa iklan sedang sibuk. Coba lagi sebentar lagi.', t); }, at);
+        if (p) use(p); else if (n < 1) pure(n + 1, at); else stuck('Server tanpa iklan belum bisa memutar video ini.', at);
       };
       wrap.append(el('div', { className: 'watch' }, el('div', {}, seat, h1, by, acts), side));
-      if (App.set.ytads === 'bersih') pure(); else normal();
+      if (App.set.yt === 'iklan') normal(); else pure();
       live.late = info.then(v => {
         if (gone) return ''; h1.textContent = live.title = v.title || live.title; by.textContent = [v.author, v.viewCount ? views(v.viewCount) + ' tayangan' : ''].filter(Boolean).join(', ');
         side.replaceChildren(...(v.recommendedVideos || []).slice(0, 14).map(x => card(x, open))); return live.title;
@@ -194,5 +279,5 @@
     return { title: q ? q + ' di YouTube' : 'YouTube', stop() { } };
   }
   const is = u => { try { const h = new URL(u).hostname; return /(^|\.)youtube(-nocookie)?\.com$/.test(h) && !/^(music|studio|accounts)\./.test(h) || h === 'youtu.be'; } catch { return false; } };
-  window.YT = { show, is, api };
+  window.YT = { show, is, api, _sidx: sidx };
 })();
