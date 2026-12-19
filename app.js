@@ -241,7 +241,7 @@
       if (t.frame !== f) return;
       const d = f.contentDocument;
       if (!d || !d.body || !d.getElementById('amz-base')) { if (Date.now() - t0 < 15e3) setTimeout(ready, 25); return; }
-      const tidy = async () => { if (t.frame !== f) return; Engine.mend(d); if (view.mode === 'mobile') await Engine.fit(d); darken(t); };
+      const tidy = t.tidy = async () => { if (t.frame !== f) return; wake(d); again(t, d); Engine.mend(d); if (view.mode === 'mobile') await Engine.fit(d); darken(t); };
       let due = 0; const soon = () => { if (!due) due = setTimeout(() => { due = 0; tidy(); }, 260); };      // styles arrive in bursts: lay the page out once per burst
       bind(t, d);
       const back = () => { if (t.frame !== f) return; const h = /#(.+)$/.exec(e.url); if (e.y) f.contentWindow.scrollTo(0, e.y); else if (h) jump(d, h[1]); };
@@ -288,15 +288,51 @@
   // window, open a menu. When that is not possible, say so and offer the working site.
   const POP = '[role=dialog],[role=alertdialog],[aria-modal=true],dialog,[class*="modal" i],[class*="popup" i],[class*="overlay" i],[class*="consent" i],[class*="cookie" i],[class*="interstitial" i],[class*="age-" i],[id*="modal" i],[id*="popup" i],[id*="overlay" i]';
   const GATE = '[role=dialog],[role=alertdialog],[aria-modal=true],dialog,[class*="modal" i],[class*="popup" i],[class*="consent" i],[class*="age-gate" i],[class*="agegate" i],[class*="interstitial" i]';     // also when the page lost its styles
-  function press(t, d, b) {
-    const w = d.defaultView, H = w.innerHeight, gone = e => e.style.setProperty('display', 'none', 'important');
-    let box = null;
+  const LEAVE = /^\W*(no\b|leave|exit|tidak\b|keluar|tinggalkan|i('| a)?m (under|not)|i am (under|not)|under 1[68]|saya (belum|di bawah)|di bawah 1[78])/i;
+  const PROVE = /upload (your |a )?(id|photo)|(scan|verify with) (your |an? )?(id|face|selfie|passport|credit card)|government[- ]issued|unggah (ktp|identitas)|digital id|yoti|verifymy/i;
+  const agreed = new Map();                // site → the buttons that were pressed to close its window. Only in memory: the site's own cookie would do this.
+  const mine = b => b.tagName + '|' + (b.getAttribute('class') || '') + '|' + (b.getAttribute('data-role') || b.id || '') + '|' + b.textContent.trim().slice(0, 60);
+  // While its window is open a site blurs or locks the page behind it, and only its script would undo that: do it here.
+  function release(d) {
+    const w = d.defaultView, H = w.innerHeight, locked = e => { const s = w.getComputedStyle(e); return /blur\(/.test(s.filter) || s.pointerEvents === 'none' || +s.opacity < .35; };
+    for (const e of d.querySelectorAll('[inert]')) e.removeAttribute('inert');
+    const held = [d.body, ...d.body.querySelectorAll('div,main,section,article')].filter(e => e.offsetWidth > w.innerWidth * .6 && e.offsetHeight > H * .6 && /static|relative/.test(w.getComputedStyle(e).position) && locked(e));
+    for (const e of held) {
+      for (const r of [d.documentElement, d.body, e]) for (const c of [...r.classList]) { if (!locked(e)) break; r.classList.remove(c); if (locked(e)) r.classList.add(c); }
+      if (locked(e)) for (const [k, v] of [['filter', 'none'], ['pointer-events', 'auto'], ['opacity', '1']]) e.style.setProperty(k, v, 'important');
+    }
+  }
+  function windowOf(d, b) {                // the window this button stands in, if any
+    const w = d.defaultView; let box = null;
     for (let p = b; p && p !== d.body && p !== d.documentElement; p = p.parentElement) if (w.getComputedStyle(p).position === 'fixed' || (p.matches(POP) && (/fixed|absolute/.test(w.getComputedStyle(p).position) || p.matches(GATE) && p.textContent.length < 1500))) box = p;
-    if (box && !/^(HEADER|NAV)$/.test(box.tagName) && !(box.getBoundingClientRect().top <= 2 && box.offsetHeight < 130)) {
-      gone(box);                           // and the dark sheet behind it
-      for (const e of d.body.querySelectorAll('div,section')) { const s = w.getComputedStyle(e); if (s.position === 'fixed' && e.offsetHeight > H * .8 && e.offsetWidth > w.innerWidth * .8 && e.textContent.trim().length < 3) gone(e); }
-      for (const e of d.querySelectorAll('[inert]')) e.removeAttribute('inert');
-      return;
+    return box && !/^(HEADER|NAV)$/.test(box.tagName) && !(box.getBoundingClientRect().top <= 2 && box.offsetHeight < 130) ? box : null;
+  }
+  function closeWindow(d, box) {
+    const w = d.defaultView, H = w.innerHeight, gone = e => e.style.setProperty('display', 'none', 'important');
+    gone(box);                             // and the dark sheet behind it
+    for (const e of d.body.querySelectorAll('div,section')) { const s = w.getComputedStyle(e); if (s.position === 'fixed' && e.offsetHeight > H * .8 && e.offsetWidth > w.innerWidth * .8 && e.textContent.trim().length < 3) gone(e); }
+    release(d);
+  }
+  // Confirmed on an earlier page of this site: the same button of the same window counts as pressed again
+  function again(t, d) {
+    const e = entry(t), was = e && agreed.get(host(e.url)); if (!was) return;
+    for (const b of d.querySelectorAll('button,[role=button],a,input[type=button]')) if (was.has(mine(b)) && b.getClientRects().length) { const box = windowOf(d, b); if (box) closeWindow(d, box); }
+  }
+  // A button that shows only a spinner waits for a script that never comes: give it words, and let it be pressed
+  function wake(d) {
+    for (const b of d.querySelectorAll('button,[role=button]')) {
+      if (b.textContent.trim() || b.getAttribute('aria-label') || b.title || b.querySelector('img,svg:not([class*="spin" i]):not([class*="load" i])') || !b.querySelector('[class*="spin" i],[class*="load" i],[role=progressbar]')) continue;
+      if (b.getClientRects().length && windowOf(d, b)) { b.disabled = false; b.textContent = 'Lanjutkan'; }
+    }
+  }
+  function press(t, d, b) {
+    const w = d.defaultView, gone = e => e.style.setProperty('display', 'none', 'important'), box = windowOf(d, b);
+    if (box) {
+      const e = entry(t), word = (b.textContent || b.value || '').trim();
+      if (LEAVE.test(word) && /\b1[678]\b|adult|dewasa|\bage\b|usia|umur/i.test(box.textContent)) return t.i > 0 ? step(t, -1) : DO.home();      // "I am under 18": do not open it
+      if (PROVE.test(box.textContent)) return ask('Situs ini meminta bukti usia', 'Pemeriksaan ini hanya bisa dilakukan di situs aslinya.', e.url);
+      const k = e && host(e.url); if (k) agreed.set(k, (agreed.get(k) || new Set()).add(mine(b)));
+      closeWindow(d, box); t.tidy?.(); return;
     }
     const ref = (b.getAttribute('aria-controls') || b.dataset.target || b.dataset.bsTarget || '').trim().split(/\s+/)[0].replace(/^#/, ''), n = ref && /^[\w:.-]+$/.test(ref) && d.getElementById(ref);
     if (n) {
@@ -464,7 +500,7 @@
     while (!keep(K.hist, hist) && hist.length > 50) hist.length = Math.floor(hist.length / 2);
   }
   async function clearAll() {
-    hist = []; unkeep(K.hist); memo.clear(); await Engine.forget();
+    hist = []; unkeep(K.hist); memo.clear(); agreed.clear(); await Engine.forget();
     for (const t of tabs) { const e = entry(t); if (t.i >= 0 && e) { t.hist = [e]; t.i = 0; } else { t.hist = []; t.i = -1; } if (t.kind === 'home') home(t); }
     keepTabs(); chrome();
   }

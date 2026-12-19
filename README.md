@@ -21,7 +21,10 @@ hanya mengizinkan gambar dari relay, jadi halaman tidak bisa menghubungi situs a
 
 - Relay tanpa kunci: 20 permintaan per menit per IP. Kunci Jina sendiri bisa diisi di Pengaturan.
 - Skrip situs tidak dijalankan: masuk akun, belanja, formulir kirim, dan aplikasi web dibuka lewat "Buka di browser asli".
-- Tombol situs: `press()` menutup jendela konfirmasi dan membuka menu; sisanya ditawari "Buka langsung".
+- Tombol situs: `press()` menutup jendela konfirmasi dan membuka menu; sisanya ditawari "Buka langsung". `release()` melepas buram/kunci
+  yang dipasang situs di belakang jendela, `wake()` memberi tulisan pada tombol yang hanya berisi lingkaran memuat, `again()` menutup jendela
+  yang sama di halaman berikutnya (hanya di memori). Jendela usia selalu menunggu pengguna menekan sendiri; "di bawah 18" kembali ke halaman
+  sebelumnya, dan situs yang meminta bukti identitas tidak dibuka lewat relay.
 - Operator internet memblokir sebagian situs (XL: Vimeo, Reddit, Archive.org, DuckDuckGo). Teks dan gambar tetap lewat relay, tetapi tidak ada relay
   untuk video: aplikasi menawarkan pencarian di YouTube atau WARP (`barred`, `App.blocked`).
 - Hanya satu server Invidious publik yang mengizinkan API dari situs lain. Bila ia mati, video tanpa iklan ikut berhenti; pengguna ditawari pemutar beriklan.

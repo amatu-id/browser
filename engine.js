@@ -379,9 +379,12 @@
 [data-amz-f~=t]{display:block!important;overflow-x:auto!important;max-width:100%!important}`;
   async function fit(d) {
     const w = d.defaultView, b = d.body; if (!w || !b) return;
-    const run = d._amzFit = {}, V = w.innerWidth, root = d.documentElement; if (V > 700 || V < 200) return;
+    const run = d._amzFit = {}, V = w.innerWidth, root = d.documentElement, css = e => w.getComputedStyle(e); if (V > 700 || V < 200) return;
     d.querySelectorAll('[data-amz-f]').forEach(e => e.removeAttribute('data-amz-f')); for (const e of [root, b]) e.style.removeProperty('overflow-x');
-    if (root.scrollWidth <= V * 1.12) return;                     // already made for a phone
+    for (const e of [root, b]) if (parseFloat(css(e).minWidth) > V || e.offsetWidth > V + 2) { e.style.setProperty('min-width', '0', 'important'); e.style.setProperty('width', 'auto', 'important'); }      // a desktop width set on the page itself
+    // a window that floats over the page never makes the page wider, so it has to be measured on its own
+    const wide = () => [...b.querySelectorAll('div,section,dialog,aside')].some(e => css(e).position === 'fixed' && e.offsetWidth && [e, ...e.querySelectorAll('div,section,form')].slice(0, 60).some(k => k.offsetWidth > V + 2 && k.getBoundingClientRect().left < V && k.getBoundingClientRect().right > 0));
+    if (root.scrollWidth <= V * 1.12 && !wide()) return;          // already made for a phone
     if (!d.getElementById('amz-fit')) { const s = d.createElement('style'); s.id = 'amz-fit'; s.textContent = FIT_CSS; d.head.append(s); }
     const add = (e, f) => { const a = e.getAttribute('data-amz-f') || ''; if (a.split(' ').includes(f)) return false; todo.push([e, f]); return true; };
     const len = new Map(), words = e => {                        // length of the text inside, counted once per element
@@ -398,7 +401,7 @@
           const r = c.getBoundingClientRect(); if (!r.width && !r.height && !c.childElementCount) continue;
           const s = w.getComputedStyle(c); if (s.display === 'none' || s.visibility === 'hidden') continue;
           const svg = tag.toLowerCase() === 'svg', kids = [...c.children].filter(k => k.offsetWidth > 0 && !/absolute|fixed/.test(w.getComputedStyle(k).position));
-          const scrolls = /auto|scroll/.test(s.overflowX);
+          const scrolls = /auto|scroll/.test(s.overflowX) && !(s.position === 'fixed' && r.height > w.innerHeight * .8);      // a full-screen window scrolls down, not sideways
           if (r.width > X + 2) {
             if (/absolute|fixed/.test(s.position)) { add(c, 'p'); if (svg) continue; }
             else if (tag === 'TABLE') { add(c, 't'); continue; }
