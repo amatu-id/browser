@@ -72,13 +72,15 @@
   }
 
   // item: {src} for an embed player or {media, kind, poster} for a file. Never leaves a black box behind: it plays or says why not.
-  function box(item, url) {
+  // `lose` is asked before giving up: true when the caller put another source in its place.
+  function box(item, url, lose) {
     const root = el('div', { className: 'player' + (item.kind === 'audio' ? ' sound' : '') }), msg = el('div', { className: 'msg' });
     if (item.height) { root.style.aspectRatio = 'auto'; root.style.height = `min(${item.height}px,72vh)`; } else if (item.ratio && item.ratio < 1) { root.classList.add('tall'); root.style.aspectRatio = String(item.ratio); }
     const out = () => window.open(url || item.src || item.media, '_blank', 'noopener');
     const spin = text => msg.replaceChildren(el('i', { className: 'spin' }), text ? el('p', { textContent: text }) : '');
     const say = (text, again) => msg.replaceChildren(el('div', { className: 'why' }, el('p', { textContent: text }), el('div', { className: 'acts' }, again && el('button', { type: 'button', className: 'btn', textContent: 'Coba lagi', onclick: again }), el('button', { type: 'button', className: 'btn hot', textContent: 'Buka di browser asli', onclick: out }))));
     const barred = async () => {             // the provider blocks the server of this video
+      if (lose?.()) return;
       const h = new URL(item.src || item.media).hostname, t = await nameOf(item, url).catch(() => ''); if (dead) return;
       root.querySelector('iframe')?.style.setProperty('visibility', 'hidden');      // a cut-off frame is a white sheet
       msg.replaceChildren(el('div', { className: 'why' }, el('p', { textContent: `Video ini ada di ${h}, yang diblokir operator internet Anda.` }), el('div', { className: 'acts' },
@@ -120,7 +122,7 @@
     const drop = () => { lib?.destroy(); lib = null; clearTimeout(tm); };
     const next = () => {
       drop(); if (dead) return;
-      if (++step >= ways.length) { v.removeAttribute('src'); say('Media ini tidak bisa diputar di sini. Pemiliknya mungkin hanya mengizinkannya di situs asli.', () => { step = -1; next(); }); reach(media).then(ok => { if (!ok && !dead && step >= ways.length) barred(); }); return; }
+      if (++step >= ways.length) { v.removeAttribute('src'); if (lose?.()) return; say('Media ini tidak bisa diputar di sini. Pemiliknya mungkin hanya mengizinkannya di situs asli.', () => { step = -1; next(); }); reach(media).then(ok => { if (!ok && !dead && step >= ways.length) barred(); }); return; }
       spin(); tm = setTimeout(() => { if (!dead && v.readyState < 1) next(); }, 14e3);
       Promise.resolve().then(ways[step]).then(() => v.play()).catch(x => { if (!dead && x && x.message === 'hls') next(); else if (x && x.name === 'NotAllowedError') msg.replaceChildren(); });
     };

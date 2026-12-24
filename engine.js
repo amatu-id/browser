@@ -271,6 +271,17 @@
       if (!lost) { const h = doc.querySelector('article h1,main h1,h1'), m = h || doc.querySelector('article,main'); if (h) h.after(at); else if (m) m.prepend(at); else doc.body.prepend(at); }
       if (f.y) ytCard(at, f.y); else card(at, f.u, f.k ? 'media' : 'frame', f.k === 'audio' ? 'Putar audio' : 'Putar video', po);
     } else if (lost) lost.remove();
+    // The page names the file itself: play that in our own player. The site's frame, or another address of the same video, is the second try.
+    const sure = found.filter(f => f.sure), file = sure.find(f => f.k);
+    if (file) {
+      const site = h => h.split('.').slice(/\.(co|com|net|org|or|go|ac|web|my)\.\w\w$/.test(h) ? -3 : -2).join('.'), here = site(new URL(base).hostname);
+      const a = [...doc.querySelectorAll('.amz-media')].find(x => x.getAttribute('href') === file.u) || [...doc.querySelectorAll('.amz-media[data-amz=frame]')].find(x => site(new URL(x.getAttribute('href')).hostname) === here && !/maps/.test(x.getAttribute('href')));
+      if (a) {
+        const was = a.getAttribute('href'), rest = [...new Set([was, ...sure.map(f => f.u)])].filter(u => u !== file.u && !ytId(u)).slice(0, 3);
+        if (was !== file.u) { const po = file.poster && pic(file.poster, base); a.setAttribute('href', file.u); a.setAttribute('data-amz', 'media'); a.firstChild.textContent = file.k === 'audio' ? 'Putar audio' : 'Putar video'; if (po) a.setAttribute('style', `min-height:220px;background-image:url("${po.replace(/"/g, '%22')}")`); }
+        if (rest.length) a.setAttribute('data-amz-alt', rest.join('\n'));
+      }
+    }
     await breathe(signal);
 
     // the real picture of a lazy page often sits in <noscript>, next to a placeholder only a script would have replaced

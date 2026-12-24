@@ -35,6 +35,34 @@
     throw last || new Error('yt');
   }
 
+  // Behind that one address stand several machines and now and then one of them hangs: it takes 20 seconds to answer 502
+  // (2026-12-24). So every answer is tried with two bytes of its video first, and while one is slow the next is asked already.
+  const sick = new Map();                  // machine → when it last failed
+  const maker = v => { const f = (v.adaptiveFormats || [])[0] || (v.formatStreams || [])[0]; try { return new URL(f.url, good).searchParams.get('issuer') || ''; } catch { return ''; } };
+  async function alive(v, sig) {
+    const all = v.adaptiveFormats || [], f = all.find(x => x.itag == 134) || all.find(x => /avc1/.test(x.type)) || (v.formatStreams || [])[0]; if (!f) throw new Error('kosong');
+    const m = maker(v); if (Date.now() - (sick.get(m) || 0) < 6e4) throw new Error('sakit');
+    const r = await fetch(new URL(f.url, good).href, { headers: { Range: 'bytes=0-1' }, credentials: 'omit', referrerPolicy: 'no-referrer', signal: sig });
+    if (r.status !== 206) { sick.set(m, Date.now()); throw new Error('http ' + r.status); }
+    r.body?.cancel().catch(() => { });
+  }
+  function source(ask, first) {            // → the first description whose video really flows
+    return new Promise((ok, no) => {
+      const MAX = 5, stop = new AbortController(); let n = 0, live = 0, done = false, tm = 0, last = null;
+      const end = (f, x) => { if (done) return; done = true; clearTimeout(tm); clearTimeout(cap); stop.abort(); f(x); };
+      const cap = setTimeout(() => end(no, last || new Error('lambat')), 26e3);
+      const run = () => {
+        clearTimeout(tm); if (done || n >= MAX) return;
+        const p = n++ ? ask() : first || ask(), at = Date.now(); let m = ''; live++; tm = setTimeout(run, 3500);
+        p.then(async v => { if (!v.liveNow) { m = maker(v); await alive(v, stop.signal); } end(ok, v); }).catch(x => {
+          last = x; live--; if (done) { if (m && Date.now() - at > 6000) sick.set(m, Date.now()); return; }
+          if (n < MAX) { clearTimeout(tm); tm = setTimeout(run, Math.max(0, Math.min(700, 700 - (Date.now() - at)))); } else if (!live) end(no, x);
+        });
+      };
+      run();
+    });
+  }
+
   const thumb = id => Engine.pic('https://i.ytimg.com/vi/' + id + '/hqdefault.jpg', null, 480);
   function card(v, open) {
     const b = el('button', { type: 'button', className: 'vid', onclick: () => open('https://www.youtube.com/watch?v=' + v.videoId) },
@@ -90,8 +118,8 @@
     async function get(url, a, b, sig) {
       for (let n = 0; ; n++) {
         try {
-          const tm = AbortSignal.timeout(25e3), r = await fetch(url, { headers: { Range: `bytes=${a}-${b}` }, credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.any ? AbortSignal.any([sig, tm]) : sig });
-          if (r.status !== 206) throw Object.assign(new Error('http ' + r.status), { hard: r.status === 403 || r.status === 410 });
+          const tm = AbortSignal.timeout(15e3), r = await fetch(url, { headers: { Range: `bytes=${a}-${b}` }, credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.any ? AbortSignal.any([sig, tm]) : sig });
+          if (r.status !== 206) throw Object.assign(new Error('http ' + r.status), { hard: r.status === 403 || r.status === 410 || r.status >= 500 && n > 0 });
           const d = await r.arrayBuffer(); if (d.byteLength !== b - a + 1) throw new Error('cut'); return d;
         } catch (x) { if (sig.aborted || dead || x.hard || n >= 3) throw x; await new Promise(r => setTimeout(r, 500 * (n + 1))); }
       }
@@ -193,7 +221,7 @@
     }
     const lower = () => { const k = [...best.keys()].filter(x => x < q).sort((a, b) => b - a)[0]; if (!k) return false; q = k; sel.value = k; ours = Date.now(); src(vid.currentTime); App.toast('Koneksi lambat. Kualitas diturunkan ke ' + k + 'p.'); return true; };
     const src = (at = 0) => { if (mse) { fd?.stop(); fd = feed(vid, [best.get(q), sound], at, broke); start(vid); return watch(); } vid.src = fix(solo ? whole.url : best.get(q).url); if (!solo && !au.getAttribute('src')) au.src = fix(sound.url); if (at) { vid.currentTime = at; if (!solo) au.currentTime = at; } start(vid); if (!solo) start(au); watch(); };
-    const watch = () => { clearTimeout(late); late = setTimeout(() => { if (!dead && on && !seen) fall(); }, mse ? 25e3 : 14e3); };
+    const watch = () => { clearTimeout(late); late = setTimeout(() => { if (!dead && on && !seen) fall(); }, mse ? 18e3 : 14e3); };
     const fall = () => { if (dead) return; const t = vid.currentTime || from; stop(); give(t); };
     const toggle = () => { on = !on; if (on) { if (vid.ended) { vid.currentTime = 0; au.currentTime = 0; } start(vid); if (!solo) start(au); } else { halt(vid); halt(au); } draw(); };
     const move = t => { t = Math.max(0, Math.min(len(), t)); vid.currentTime = t; if (!solo) au.currentTime = t; jumped = Date.now(); tick(); };
@@ -219,6 +247,23 @@
     function stop() { dead = true; clearTimeout(idle); clearTimeout(late); clearInterval(beat); fd?.stop(); for (const m of [vid, au]) { m.pause(); m.removeAttribute('src'); m.load(); } }
     src(from); wake(); draw();
     return { root, stop, pause: () => { on = false; halt(vid); halt(au); draw(); }, vid, au };
+  }
+
+  // One video inside another page: only the player, ad-free first
+  function box(url) {
+    const id = Engine.ytId(url), root = el('div', { className: 'player' }); let p = null, dead = false, turn = 0;
+    const ask = () => api('videos/' + id + '?local=true&region=ID').then(v => { v.videoId = id; return v; });
+    const use = q => { p?.stop(); p = q; root.replaceChildren(q.root); }, wait = () => { p?.stop(); p = null; root.replaceChildren(el('div', { className: 'msg' }, el('i', { className: 'spin' }))); };
+    const b = (t, f, hot) => el('button', { type: 'button', className: 'btn' + (hot ? ' hot' : ''), textContent: t, onclick: f });
+    const say = (text, at, ads) => { p?.stop(); p = null; root.replaceChildren(el('div', { className: 'msg' }, el('div', { className: 'why' }, el('p', { textContent: text }), el('div', { className: 'acts' }, b('Coba lagi', () => pure(1, at), !ads), ads ? null : b('Putar dengan iklan', normal), b('Buka di YouTube', () => window.open(url, '_blank', 'noopener'), ads))))); };
+    const normal = () => { turn++; use(official(id, '', () => { if (!dead) say('Pemilik video ini tidak mengizinkannya diputar di luar YouTube.', 0, true); })); };
+    const pure = async (n = 0, at = 0) => {
+      const my = ++turn, stale = () => dead || my !== turn; wait(); const v = await source(ask).catch(() => null); if (stale()) return;
+      const q = v && !v.liveNow && player(v, t => { if (stale()) return; if (n < 2) pure(n + 1, t); else say('Server tanpa iklan sedang sibuk.', t); }, at);
+      if (q) use(q); else say(v && v.liveNow ? 'Siaran langsung belum bisa diputar tanpa iklan.' : 'Server tanpa iklan belum bisa memutar video ini.', at);
+    };
+    if (App.set.yt === 'iklan') normal(); else pure();
+    return { root, stop() { dead = true; p?.stop(); }, pause() { p?.pause?.(); } };
   }
 
   // The list server is down: read YouTube's own page through the relay
@@ -254,7 +299,7 @@
       const pure = async (n = 0, at = 0) => {      // n: how often it was tried already
         const my = ++turn, stale = () => gone || my !== turn; tried = true; bar(true); live.player?.stop(); live.player = null; live.open = false;
         seat.replaceChildren(el('div', { className: 'player' }, el('div', { className: 'msg' }, el('i', { className: 'spin' })))); App.paint();
-        const v = await Promise.race([(n ? ask() : info).catch(() => null), new Promise(r => setTimeout(r, 15e3, null))]); if (stale()) return;
+        const v = await source(ask, n ? null : info).catch(() => null); if (stale()) return;
         if (v && v.liveNow) return stuck('Siaran langsung belum bisa diputar tanpa iklan.', 0);
         const p = v && player(v, t => { if (stale()) return; if (n < 2) pure(n + 1, t); else stuck('Server tanpa iklan sedang sibuk. Coba lagi sebentar lagi.', t); }, at);
         if (p) use(p); else if (n < 1) pure(n + 1, at); else stuck('Server tanpa iklan belum bisa memutar video ini.', at);
@@ -279,5 +324,5 @@
     return { title: q ? q + ' di YouTube' : 'YouTube', stop() { } };
   }
   const is = u => { try { const h = new URL(u).hostname; return /(^|\.)youtube(-nocookie)?\.com$/.test(h) && !/^(music|studio|accounts)\./.test(h) || h === 'youtu.be'; } catch { return false; } };
-  window.YT = { show, is, api, _sidx: sidx };
+  window.YT = { show, is, api, box, source, _sidx: sidx };
 })();

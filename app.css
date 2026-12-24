@@ -192,3 +192,15 @@ body.full #bar,body.full #foot,body.full #amatu-home{display:none!important}
 #incog{display:none;width:30px;height:32px;place-items:center;color:var(--dim);flex:none}body.private #incog{display:grid}
 @media(max-width:700px){#sheet.cine{width:100%}.hint{flex-wrap:wrap}.hint span{flex:1 1 60%}}
 .player .why.low{position:absolute;left:10px;right:10px;bottom:10px;max-width:none;padding:10px 14px;font-size:14px}.player .why.low p{margin-bottom:8px}
+
+/* display mode, video inside a page */
+#nav .mode{display:flex;align-items:center;gap:6px;padding:0 10px}.mode b{font-size:13px;font-weight:600}
+@media(max-width:900px){.mode b{display:none}}
+.pane.phone>.scroll{left:max(0px,calc(50% - 206px));right:auto;width:412px;max-width:100%;border-inline:1px solid var(--line)}
+.pane.phone .yt{padding:12px 12px 40px}.pane.phone .watch{grid-template-columns:minmax(0,1fr)}.pane.phone .player .ctl .v{display:none}
+.pane.desk .watch{grid-template-columns:minmax(0,1fr) 300px}
+.inpage{position:absolute;left:0;top:0;z-index:2;background:#000;overflow:hidden}
+.inpage .seat{position:absolute;inset:0}
+.inpage .player,.inpage .player.tall{position:absolute;inset:0;width:auto;height:auto!important;max-height:none;margin:0;border-radius:0;aspect-ratio:auto!important}
+.inpage .shutv{position:absolute;right:8px;top:8px;z-index:3;width:36px;height:36px;border-radius:50%;display:grid;place-items:center;background:rgba(0,0,0,.6);color:#fff}
+.inpage .shutv svg{width:18px;height:18px}

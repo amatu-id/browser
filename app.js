@@ -62,7 +62,7 @@
     return t;
   }
   function pick(t) {
-    if (cur && cur !== t) { cur.pane.hidden = true; cur.live?.pause?.(); }
+    if (cur && cur !== t) { cur.pane.hidden = true; cur.live?.pause?.(); cur.clip?.pause(); }
     cur = t; t.used = Date.now(); t.pane.hidden = false;
     if (t.asleep) { t.asleep = false; show(t); }
     layout(t); chrome();
@@ -74,7 +74,7 @@
     t.ctl?.abort(); wipe(t); t.pane.remove(); tabs.splice(i, 1);
     if (!tabs.length) { cur = null; newTab(); } else if (cur === t) { cur = null; pick(tabs[Math.min(i, tabs.length - 1)]); } else chrome();
   }
-  const wipe = t => { t.live?.stop?.(); t.live = null; t.frame = null; t.box = null; t.pane.replaceChildren(); };
+  const wipe = t => { t.clip?.stop(); t.live?.stop?.(); t.live = null; t.frame = null; t.box = null; t.pane.replaceChildren(); };
   const remember = t => { const e = entry(t); if (e && t.kind === 'search') { e.y = t.pane.firstChild?.scrollTop || 0; return; } if (e && t.frame && !e.direct) try { e.y = t.frame.contentWindow.scrollY; } catch { } };
 
   function go(t, url, { replace = false, direct, fresh = false, page = false } = {}) {
@@ -189,6 +189,7 @@
     wipe(t); t.page = null;
     const [h, p] = ERR[x.code] || ['Halaman gagal dimuat', () => 'Relay tidak berhasil membuka situs ini. Muat ulang, atau buka langsung.'];
     const acts = el('div', { className: 'acts' }, btn('Muat ulang', () => reload(t), 'hot', 'reload'), btn('Buka langsung, tanpa VPN', () => openDirect(t, e.url), '', 'open'), btn('Buka di browser asli', () => window.open(e.url, '_blank', 'noopener'), '', 'out'));
+    if (/^(bot|kosong|situs|tolak|lambat)$/.test(x.code)) acts.append(btn('Lihat salinan arsip', () => archive(t, e.url), '', 'clock'));
     if (x.code === 'alamat') acts.append(btn('Cari', () => go(t, Engine.search(host(e.url))), '', 'find'));
     const say = el('p', { textContent: p(x) });
     t.pane.append(el('div', { className: 'scroll' }, el('div', { className: 'err' }, el('h1', { textContent: h }), say, acts)));
@@ -210,11 +211,13 @@
     toast('Mode langsung: situs melihat IP Anda dan iklannya tidak disaring.');
     const e = entry(t); Play.reach(url).then(ok => { if (!ok && entry(t) === e && t === cur) blocked(url); });
   }
+  // A public copy at the Internet Archive: for sites that cannot be reached or refuse the relay. It may be older than the site itself.
+  function archive(t, url) { go(t, 'https://web.archive.org/web/2/' + url, { direct: true }); toast('Salinan publik dari Internet Archive, bisa lebih lama dari situs aslinya.'); }
   // The internet provider cuts the connection to this site: only something that covers the whole device helps
   function blocked(url, title) {
     sheet('Diblokir operator internet', el('p', { className: 'note', textContent: `${host(url)} tidak bisa dijangkau dari jaringan Anda. Teks dan gambarnya masih bisa lewat VPN halaman, tetapi video dan mode langsung membutuhkan VPN untuk seluruh perangkat.` }),
       el('p', { className: 'note', textContent: 'Pasang aplikasi 1.1.1.1 (Cloudflare WARP, gratis), nyalakan, lalu muat ulang halaman ini.' }),
-      el('div', { className: 'acts', style: 'margin-top:14px' }, btn('Pasang WARP', () => window.open('https://one.one.one.one/', '_blank', 'noopener'), 'hot', 'shield'), entry(cur)?.direct && btn('Kembali ke VPN halaman', () => { shut(); go(cur, url, { replace: true, direct: false }); }, '', 'back'), title && btn('Cari videonya di YouTube', () => { shut(); ytFind(title); }, '', 'find')));
+      el('div', { className: 'acts', style: 'margin-top:14px' }, btn('Pasang WARP', () => window.open('https://one.one.one.one/', '_blank', 'noopener'), 'hot', 'shield'), entry(cur)?.direct && btn('Kembali ke VPN halaman', () => { shut(); go(cur, url, { replace: true, direct: false }); }, '', 'back'), !/archive\.org$/.test(host(url)) && btn('Lihat salinan arsip', () => { shut(); archive(cur, url); }, '', 'clock'), title && btn('Cari videonya di YouTube', () => { shut(); ytFind(title); }, '', 'find')));
   }
   const ytFind = q => go(cur, 'https://www.youtube.com/results?search_query=' + encodeURIComponent(q));
 
@@ -260,8 +263,8 @@
     const kind = a.dataset?.amz, h = a.getAttribute('href') || a.getAttribute('xlink:href') || '';
     if (h[0] === '#') { jump(a.ownerDocument, h.slice(1)); return; }
     const u = Engine.abs(h); if (!u) return;
-    if (kind === 'media') return media(u, a.textContent);
-    if (kind === 'frame') return /maps|openstreetmap/.test(u) ? newTab2(u, true) : media(u, a.textContent);
+    if (kind === 'frame' && /maps|openstreetmap/.test(u)) return newTab2(u, true);
+    if (kind === 'yt' || kind === 'media' || kind === 'frame') { if (!e?.ctrlKey && !e?.metaKey && inpage(t, a, u, kind)) return; if (kind !== 'yt') return media(u, a.textContent); }
     const x = new URL(u), here = entry(t);
     if (x.hash && here && u.replace(/#.*/, '') === here.url.replace(/#.*/, '')) return jump(a.ownerDocument, x.hash.slice(1));
     if (!a.hasAttribute('download') && Play.kind(u)) return media(u, Play.kind(u) === 'audio' ? 'Audio' : 'Video');
@@ -384,8 +387,13 @@
 
   // ---------- how the page is laid out: device, direction, zoom ----------
   function layout(t) {
-    if (!t || !t.box) return;
+    if (!t) return;
     const W = stage.clientWidth, H = stage.clientHeight; if (!W || !H) return;
+    // our own views (YouTube, players, search): a phone column on a big screen, the wide layout made small on a phone
+    const own = /^(yt|play|search)$/.test(t.kind), s = t.pane.querySelector(':scope>.scroll');
+    t.pane.classList.toggle('phone', own && W > 700 && view.mode === 'mobile'); t.pane.classList.toggle('desk', own && W <= 700 && view.mode === 'desktop');
+    if (s) s.style.zoom = own && W <= 700 && view.mode === 'desktop' ? String(Math.max(.4, W / 980)) : '';
+    if (!t.box) return;
     const mob = view.mode === 'mobile', o = view.orient, big = W > 700;
     let w = W, h = H, base = W, turn = false, dev = false;
     if (big) {
@@ -398,7 +406,7 @@
       turn = (o === 'h' && H > W) || (o === 'v' && W > H); if (turn) [w, h] = [H, W];
       base = mob ? w : Math.max(1180, w);
     }
-    const b = t.box.style, k = w / base * view.zoom;
+    const b = t.box.style, k = t.scale = w / base * view.zoom;
     t.box.className = 'box' + (dev ? ' dev' : '') + (t.box.classList.contains('dark') ? ' dark' : '');
     b.width = w + 'px'; b.height = h + 'px'; b.transformOrigin = '0 0';
     b.left = turn ? W + 'px' : Math.max(0, (W - w) / 2) + 'px'; b.top = turn ? 0 : Math.max(0, (H - h) / 2) + 'px'; b.transform = turn ? 'rotate(90deg)' : '';
@@ -412,7 +420,7 @@
     if ($('#veil').hidden) toast('Zoom ' + Math.round(z * 100) + '%');
   }
   let wz = 0; const wheelZoom = dy => { const n = Date.now(); if (n - wz < 90) return; wz = n; zoom(dy < 0 ? 1 : -1); };
-  function setMode(m) { if (m === view.mode) return; putView('mode', m); const e = entry(cur); if (e && cur.kind !== 'yt') { remember(cur); show(cur); } chrome(); }
+  function setMode(m) { if (m === view.mode) return; putView('mode', m); const e = entry(cur); if (e && /^(page|err|load)$/.test(cur.kind)) { remember(cur); show(cur); } layout(cur); chrome(); toast(m === 'mobile' ? 'Mode mobile: situs dibuka seperti di HP' : 'Mode desktop: situs dibuka seperti di komputer'); }
   async function setOrient(o) {
     putView('orient', o);
     try { if (doc.fullscreenElement && screen.orientation?.lock) { if (o === 'auto') screen.orientation.unlock(); else { await screen.orientation.lock(o === 'h' ? 'landscape' : 'portrait'); } } } catch { }
@@ -465,7 +473,8 @@
   function chrome() {
     if (!cur) return;
     const t = cur, e = t.i >= 0 ? entry(t) : null, u = $('#url');
-    drawTabs();
+    drawTabs(); layout(t);
+    const mob = view.mode === 'mobile'; doc.querySelectorAll('[data-do=mode]').forEach(b => { b.querySelector('use').setAttribute('href', mob ? '#i-phone' : '#i-desk'); const n = b.querySelector('b'); if (n) n.textContent = mob ? 'Mobile' : 'Desktop'; b.title = `Mode ${mob ? 'mobile' : 'desktop'}. Ketuk untuk pindah ke ${mob ? 'desktop' : 'mobile'}`; b.setAttribute('aria-label', b.title); });
     if (doc.activeElement !== u) u.value = e ? Engine.queryOf(e.url) || e.url.replace(/^https:\/\/(www\.)?/, '').replace(/\/$/, '') : '';
     doc.querySelectorAll('[data-do=back]').forEach(b => { b.disabled = t.i < 0; }); doc.querySelectorAll('[data-do=fwd]').forEach(b => { b.disabled = t.i >= t.hist.length - 1; });
     const off = bare(t, e); $('#vpn').classList.toggle('off', off); $('#vpn b').textContent = off ? 'Langsung' : 'VPN'; $('#vpn use').setAttribute('href', off ? '#i-open' : '#i-shield');
@@ -569,6 +578,33 @@
     const what = Play.of(u) || { src: u, lock: true, name: host(u), ratio: 16 / 9 }, snd = what.kind === 'audio' || /audio/i.test(label), p = Play.box(what.media && snd ? { ...what, kind: 'audio' } : what, u);
     sheet(snd ? 'Audio' : 'Video', p.root, el('p', { className: 'note', textContent: 'Diputar langsung dari ' + host(u) + ' karena relay tidak membawa video, jadi situs itu melihat IP Anda.' }), el('div', { className: 'acts' }, what.media ? btn('Unduh', () => fileSheet(u), '', 'down') : btn('Muat ulang pemutar', p.reload, '', 'reload'), btn('Buka di browser asli', () => window.open(u, '_blank', 'noopener'), '', 'out')));
     $('#sheet').classList.add('cine'); onShut = p.stop;
+  }
+  // The video plays where it stands in the page. The page itself is locked (no address but the picture servers), so the player
+  // lies above it, exactly over the card, and follows it while the page scrolls or is zoomed.
+  function inpage(t, a, u, kind) {
+    const d = a.ownerDocument, f = t.frame; if (!f || f.contentDocument !== d) return false;
+    const list = kind === 'yt' ? [u] : [u, ...(a.dataset.amzAlt || '').split('\n').filter(Boolean)], of = x => { const w = Play.of(x) || { src: x, lock: true, name: host(x), ratio: 16 / 9 }; return w.media && /audio/i.test(a.textContent) ? { ...w, kind: 'audio' } : w; };
+    const first = kind === 'yt' ? {} : of(u), snd = first.kind === 'audio'; if (a.getBoundingClientRect().width * t.scale < 230 && !snd) return false;      // too small for buttons: use the big window
+    t.clip?.stop();
+    const old = a.getAttribute('style'), put = (k, v) => a.style.setProperty(k, v, 'important');
+    for (const [k, v] of [['display', 'block'], ['padding', '0'], ['min-height', '0'], ['height', first.height || snd ? (snd ? 110 : first.height) + 'px' : 'auto'], ['aspect-ratio', first.height || snd ? 'auto' : String(first.ratio || 16 / 9)], ['max-height', '86vh'], ['max-width', '960px'], ['overflow', 'hidden'], ['background', '#000']]) put(k, v);
+    const seat = el('div', { className: 'seat' }), hold = el('div', { className: 'inpage' }, seat, el('button', { type: 'button', className: 'shutv', title: 'Tutup video', ariaLabel: 'Tutup video', onclick: () => clip.stop() }, ic('x')));
+    let p = null, raf = 0, last = '', dead = false;
+    const play = i => { p?.stop(); p = kind === 'yt' ? YT.box(u) : Play.box(of(list[i]), list[i], i + 1 < list.length ? () => { if (dead) return true; setTimeout(() => { if (!dead) play(i + 1); }); return true; } : null); seat.replaceChildren(p.root); };
+    const place = () => {
+      if (dead) return; if (!a.isConnected || t.frame !== f || f.contentDocument !== d) return clip.stop(); raf = requestAnimationFrame(place); if (t !== cur) return;
+      const r = a.getBoundingClientRect(), k = t.scale, now = [r.left * k, r.top * k, r.width * k, r.height * k].map(x => Math.round(x * 2) / 2).join(' '); if (now === last) return; last = now;
+      const [x, y, w, h] = now.split(' '); hold.style.cssText = `transform:translate(${x}px,${y}px);width:${w}px;height:${h}px`;
+    };
+    const clip = t.clip = { stop() { if (dead) return; dead = true; cancelAnimationFrame(raf); p?.stop(); hold.remove(); if (t.clip === clip) t.clip = null; if (old === null) a.removeAttribute('style'); else a.setAttribute('style', old); }, pause() { p?.pause(); }, get vid() { return hold.querySelector('video'); } };
+    // a finger or wheel on the video still scrolls the page
+    const by = dy => f.contentWindow.scrollBy(0, dy / t.scale); let y0 = 0;
+    hold.addEventListener('wheel', e => { if (e.ctrlKey || e.metaKey) return; e.preventDefault(); by(e.deltaY); }, { passive: false });
+    hold.addEventListener('touchstart', e => { y0 = e.touches[0].clientY; }, { passive: true });
+    hold.addEventListener('touchmove', e => { if (e.touches.length > 1 || e.target.closest('input,select')) return; const y = e.touches[0].clientY; by(y0 - y); y0 = y; }, { passive: true });
+    t.box.append(hold); place(); play(0);
+    if (kind !== 'yt') toast('Video diputar langsung dari ' + host(u) + '. Situs itu melihat IP Anda.');
+    return true;
   }
   function getVideo(u) { try { navigator.clipboard?.writeText(u).catch(() => { }); } catch { } note('Video YouTube', u); window.open('/downloader/', 'amatu-downloader'); toast('Tautan disalin. Tempel di Downloader.'); }
   function downloadsSheet() {
@@ -682,7 +718,7 @@
   const DO = {
     back: () => step(cur, -1), fwd: () => step(cur, 1), home: () => { if (cur.i < 0 && cur.kind === 'home') return; remember(cur); cur.hist.splice(0, cur.hist.length); cur.i = -1; home(cur); }, reload: () => cur.busy > 0 ? stop(cur) : reload(cur),
     mark: () => { const e = entry(cur); if (!e) return; const on = marks.some(m => m.u === e.url); marks = on ? marks.filter(m => m.u !== e.url) : [...marks, { t: cur.title.slice(0, 60), u: e.url }]; save(K.marks, marks); chrome(); toast(on ? 'Penanda dihapus' : 'Ditambahkan ke beranda'); },
-    vpn: vpnSheet, menu: menuSheet, history: historySheet, downloads: downloadsSheet, pdf: pdfSheet, tabs: tabsSheet, full: () => full(),
+    vpn: vpnSheet, menu: menuSheet, history: historySheet, downloads: downloadsSheet, pdf: pdfSheet, tabs: tabsSheet, full: () => full(), mode: () => setMode(view.mode === 'mobile' ? 'desktop' : 'mobile'),
   };
   doc.addEventListener('click', e => { const b = e.target.closest('[data-do]'); if (b && !b.disabled) DO[b.dataset.do](); });
   function keys(e) {
